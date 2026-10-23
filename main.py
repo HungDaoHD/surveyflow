@@ -60,14 +60,21 @@ from qme_auth import get_access_token
 # SURVEY_ID   = 723512               # int  — survey ID từ QMe
 # SURVEY_NAME = "VN8996 - Ting Ting W4" # str  — tên thư mục output
 
-SURVEY_ID   = 723564               # int  — survey ID từ QMe
-SURVEY_NAME = "VN8971 - Acecook DBA" # str  — tên thư mục output
+# SURVEY_ID   = 723564               # int  — survey ID từ QMe
+# SURVEY_NAME = "VN8971 - Acecook DBA" # str  — tên thư mục output
 
 # SURVEY_ID   = 723815               # int  — survey ID từ QMe
 # SURVEY_NAME = "VN9041 - VN Forecast - OWNERS" # str  — tên thư mục output
 
 # SURVEY_ID   = 723812               # int  — survey ID từ QMe
 # SURVEY_NAME = "VN9041 - VN Forecast - CAR INTENDERS" # str  — tên thư mục output
+
+# SURVEY_ID   = 723655               # int  — survey ID từ QMe
+# SURVEY_NAME = "VN9017 - Skoda MS 2026" # str  — tên thư mục output
+
+SURVEY_ID   = 723652               # int  — survey ID từ QMe
+SURVEY_NAME = "VN9017 - Skoda MC 2026" # str  — tên thư mục output
+
 
 # Bật/tắt từng bước
 FETCH_MCP     = True  # True  = fetch lại data từ QMe (ghi đè mcp/)

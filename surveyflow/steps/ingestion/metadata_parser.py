@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 logger = logging.getLogger(__name__)
 
@@ -254,6 +255,20 @@ def _translate_condition_node(
     # use direct choice codes in condition rules — no translation needed.
     _needs_translation = (q_ids_with_answer_ids is None) or (q_id_str in q_ids_with_answer_ids)
 
+    # Question-to-question comparison: value is "Q.{question_id}", e.g.
+    # {"id": "818304", "operator": "greater", "value": "Q.818303"}.
+    ref_match = _QUESTION_REF_RE.fullmatch(raw_value) if isinstance(raw_value, str) else None
+    if ref_match:
+        ref_label = id_to_label.get(ref_match.group(1))
+        if ref_label is None:
+            raise ValueError(
+                f"show_condition/contradiction rule of question '{owner_label}': "
+                f"referenced question_id '{ref_match.group(1)}' (from value '{raw_value}') "
+                "not found in survey definition"
+            )
+        translated["compare_question"] = ref_label
+        return translated
+
     if input_type == "select" and not _is_numeric_op(operator) and operator not in _NULL_OPS:
         if isinstance(raw_value, list):
             codes = []
@@ -306,6 +321,9 @@ _NUMBER_ANSWER_MAP: dict[str, str] = {
 
 # Null-check operators — value is always null, no code translation needed.
 _NULL_OPS = {"is_null", "is_not_null"}
+
+# Rule value that points at another question instead of a literal, e.g. "Q.818303".
+_QUESTION_REF_RE = re.compile(r"Q\.(\d+)")
 
 
 def _is_numeric_op(op: str) -> bool:

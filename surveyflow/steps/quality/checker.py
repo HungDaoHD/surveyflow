@@ -68,7 +68,9 @@ def eval_condition_vec(
         has_ans = has_answer_vec(q_meta, df)
         return has_ans if operator == "is_not_null" else ~has_ans
 
-    if operator.startswith("count_"):
+    if "compare_question" in node:
+        result = _eval_compare_question(node["compare_question"], operator, raw_cols, df, label_to_q)
+    elif operator.startswith("count_"):
         result = _eval_count(node.get("value"), operator, atype, raw_cols, df)
     elif "codes" in node:
         result = _eval_select(node["codes"], operator, atype, raw_cols, df)
@@ -213,6 +215,41 @@ def _eval_numeric(
     return mapping.get(operator, pd.Series(False, index=df.index))
 
 
+def _eval_compare_question(
+    ref_label: str,
+    operator: str,
+    raw_cols: list[str],
+    df: pd.DataFrame,
+    label_to_q: dict[str, dict],
+) -> pd.Series:
+    """Compare a question's value (choice code or number) against another question's.
+
+    Only single-column questions can be compared. A row where either side is
+    empty always evaluates to False.
+    """
+    ref_meta = label_to_q.get(ref_label)
+    if ref_meta is None or not raw_cols:
+        return pd.Series(False, index=df.index)
+    ref_cols = ref_meta.get("rawdata_columns") or [ref_meta.get("label", ref_label)]
+    if len(raw_cols) != 1 or len(ref_cols) != 1:
+        return pd.Series(False, index=df.index)
+    if raw_cols[0] not in df.columns or ref_cols[0] not in df.columns:
+        return pd.Series(False, index=df.index)
+
+    left  = pd.to_numeric(df[raw_cols[0]], errors="coerce")
+    right = pd.to_numeric(df[ref_cols[0]], errors="coerce")
+    both  = left.notna() & right.notna()
+    mapping = {
+        "equal":            left == right,
+        "not_equal":        (left != right) & both,
+        "greater":          left > right,
+        "greater_or_equal": left >= right,
+        "less":             left < right,
+        "less_or_equal":    left <= right,
+    }
+    return mapping.get(operator, pd.Series(False, index=df.index))
+
+
 def _eval_count(
     value: Any,
     operator: str,
@@ -262,6 +299,8 @@ def describe_condition(node: dict) -> str:
         return f" {op} ".join(f"({p})" if " " in p else p for p in parts)
     q  = node.get("question", "?")
     op = node.get("operator", "?")
+    if "compare_question" in node:
+        return f"{q} {op} {node['compare_question']}"
     if "codes" in node:
         return f"{q} {op} {node['codes']}"
     return f"{q} {op} {node.get('value')}"

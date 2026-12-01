@@ -25,6 +25,13 @@ The global Total column (``is_total``) is never tested — it has no letter.
 
 n (and the 0/1 proportions) are computed on respondents who ANSWERED the
 question inside the column, the same base the percentage uses.
+
+Weighted tables (datatable.json ``"weight"``): means/proportions are weighted
+(m = Σwy / Σw) and their variance uses Taylor linearization,
+Var(m) = n/(n-1) · Σ w²(y - m)² / (Σw)², with n = real respondents; the t-test
+is Welch's with Satterthwaite df on those variances. With all weights = 1 this
+is exactly the unweighted Welch test. ``min_base`` always counts real
+respondents (unweighted n).
 """
 from __future__ import annotations
 
@@ -43,9 +50,9 @@ VALID_SIG_TOTAL = {"overlap", "vs_rest", "none"}
 DEFAULT_MIN_BASE = 30
 DEFAULT_SIG_TOTAL = "vs_rest"
 
-# sample_fn(col_index, mask) -> (row_index_labels, values[n, K]) of the
-# respondents inside *mask* who answered the question; values may be 0/1 or
-# numeric (mean rows).
+# sample_fn(col_index, mask) -> (row_index_labels, values[n, K], weights[n] | None)
+# of the respondents inside *mask* who answered the question; values may be
+# 0/1 or numeric (mean rows); weights is None for unweighted tables.
 SampleFn = Callable[[int, pd.Series], "tuple[np.ndarray, np.ndarray]"]
 
 
@@ -136,7 +143,7 @@ def validate_sheet_sig(sheet: dict, *, paired_mode_available: bool, where: str =
             )
 
 
-def describe(opts: SigOptions, *, paired_mode: bool = False) -> str:
+def describe(opts: SigOptions, *, paired_mode: bool = False, weight: Optional[str] = None) -> str:
     """One-line legend written under the sheet title."""
     parts = []
     if 95 in opts.levels:
@@ -147,6 +154,8 @@ def describe(opts: SigOptions, *, paired_mode: bool = False) -> str:
         method = "Paired t-test (matrix brand columns); Welch t-test elsewhere"
     else:
         method = "Welch t-test"
+    if weight:
+        method += f" (weighted by {weight}, Taylor linearization)"
     txt = f"Sig test: {', '.join(parts)}    |    Method: {method}    |    Min base: {opts.min_base}"
     if opts.p_adjust:
         txt += f"    |    p-values adjusted: {opts.p_adjust}"
@@ -176,6 +185,42 @@ def welch(a1: np.ndarray, a2: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
     denom = v1n ** 2 / (n1 - 1) + v2n ** 2 / (n2 - 1)
     dfw = np.where(denom > 0, (v1n + v2n) ** 2 / np.where(denom > 0, denom, 1.0), 1.0)
     p = np.where(valid, 2.0 * _scipy_stats.t.sf(np.abs(t), df=dfw), np.nan)
+    return t, p
+
+
+def _taylor_mean_var(a: np.ndarray, w: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
+    """Weighted mean and Taylor-linearised variance of the mean, per column.
+    a shape (n, K), w shape (n,)."""
+    n = a.shape[0]
+    sw = w.sum()
+    m = (w[:, None] * a).sum(0) / sw
+    v = n / (n - 1) * ((w[:, None] ** 2) * (a - m) ** 2).sum(0) / sw ** 2
+    return m, v
+
+
+def welch_weighted(a1: np.ndarray, w1: np.ndarray,
+                   a2: np.ndarray, w2: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
+    """Welch t-test on weighted means (Taylor variance, Satterthwaite df)."""
+    n1, n2 = a1.shape[0], a2.shape[0]
+    m1, v1 = _taylor_mean_var(a1, w1)
+    m2, v2 = _taylor_mean_var(a2, w2)
+    se = np.sqrt(v1 + v2)
+    valid = se > 0
+    t = np.where(valid, (m1 - m2) / np.where(valid, se, 1.0), 0.0)
+    denom = v1 ** 2 / (n1 - 1) + v2 ** 2 / (n2 - 1)
+    dfw = np.where(denom > 0, (v1 + v2) ** 2 / np.where(denom > 0, denom, 1.0), 1.0)
+    p = np.where(valid, 2.0 * _scipy_stats.t.sf(np.abs(t), df=dfw), np.nan)
+    return t, p
+
+
+def paired_weighted(a1: np.ndarray, a2: np.ndarray, w: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
+    """Paired t-test on the weighted mean difference (Taylor variance, df n-1)."""
+    n = a1.shape[0]
+    m, v = _taylor_mean_var(a1 - a2, w)
+    se = np.sqrt(v)
+    valid = se > 0
+    t = np.where(valid, m / np.where(valid, se, 1.0), 0.0)
+    p = np.where(valid, 2.0 * _scipy_stats.t.sf(np.abs(t), df=n - 1), np.nan)
     return t, p
 
 
@@ -291,8 +336,8 @@ def run_sig(
                             m1, rest1 = m1 & ~m2, True
                         elif getattr(bc2, "is_group_total", False) and not getattr(bc1, "is_group_total", False):
                             m2, rest2 = m2 & ~m1, True
-                    idx1, a1 = _sample(i1, m1, not rest1)
-                    idx2, a2 = _sample(i2, m2, not rest2)
+                    idx1, a1, w1 = _sample(i1, m1, not rest1)
+                    idx2, a2, w2 = _sample(i2, m2, not rest2)
 
                     if paired_test:
                         common = np.intersect1d(idx1, idx2)
@@ -300,11 +345,17 @@ def run_sig(
                             continue
                         pos1 = pd.Index(idx1).get_indexer(common)
                         pos2 = pd.Index(idx2).get_indexer(common)
-                        t, p = paired(a1[pos1], a2[pos2])
+                        if w1 is None:
+                            t, p = paired(a1[pos1], a2[pos2])
+                        else:
+                            t, p = paired_weighted(a1[pos1], a2[pos2], w1[pos1])
                     else:
                         if len(idx1) < opts.min_base or len(idx2) < opts.min_base:
                             continue
-                        t, p = welch(a1, a2)
+                        if w1 is None:
+                            t, p = welch(a1, a2)
+                        else:
+                            t, p = welch_weighted(a1, w1, a2, w2)
 
                     for k in range(n_rows):
                         if np.isnan(p[k]):
@@ -333,7 +384,12 @@ def answered(series: pd.Series) -> pd.Series:
     return series.notna() & (series.astype(str).str.strip() != "")
 
 
-def indicator_sampler(col: pd.Series, code_sets: "list[set[float]]") -> SampleFn:
+def _w_of(weights: Optional[pd.Series], sel: pd.Series) -> Optional[np.ndarray]:
+    return None if weights is None else weights[sel].to_numpy(dtype=float)
+
+
+def indicator_sampler(col: pd.Series, code_sets: "list[set[float]]",
+                      weights: Optional[pd.Series] = None) -> SampleFn:
     """0/1 samples: row k = 1 when the answer is in code_sets[k].
     Respondents without an answer are excluded (base = answerers)."""
     num = pd.to_numeric(col, errors="coerce")
@@ -345,11 +401,12 @@ def indicator_sampler(col: pd.Series, code_sets: "list[set[float]]") -> SampleFn
         vals = num[sel].to_numpy(dtype=float)
         arr = np.column_stack([np.isin(vals, t) for t in targets]).astype(float) \
             if targets else np.empty((len(vals), 0))
-        return sel[sel].index.to_numpy(), arr
+        return sel[sel].index.to_numpy(), arr, _w_of(weights, sel)
     return fn
 
 
-def ma_union_sampler(frame: pd.DataFrame, sel_cols: list) -> SampleFn:
+def ma_union_sampler(frame: pd.DataFrame, sel_cols: list,
+                     weights: Optional[pd.Series] = None) -> SampleFn:
     """0/1 samples for an MA net row: 1 = any of *sel_cols* == 1.
     Answered = any column of the question (all of *frame*) is non-NaN."""
     num = frame.apply(pd.to_numeric, errors="coerce")
@@ -358,15 +415,16 @@ def ma_union_sampler(frame: pd.DataFrame, sel_cols: list) -> SampleFn:
 
     def fn(_i: int, mask: pd.Series):
         sel = mask & ok
-        return sel[sel].index.to_numpy(), hit[sel].to_numpy()[:, None]
+        return sel[sel].index.to_numpy(), hit[sel].to_numpy()[:, None], _w_of(weights, sel)
     return fn
 
 
-def value_sampler(values: pd.Series) -> SampleFn:
+def value_sampler(values: pd.Series, weights: Optional[pd.Series] = None) -> SampleFn:
     """Numeric samples (one row) for mean sig; NaN values are excluded."""
     ok = values.notna()
 
     def fn(_i: int, mask: pd.Series):
         sel = mask & ok
-        return sel[sel].index.to_numpy(), values[sel].to_numpy(dtype=float)[:, None]
+        return (sel[sel].index.to_numpy(), values[sel].to_numpy(dtype=float)[:, None],
+                _w_of(weights, sel))
     return fn

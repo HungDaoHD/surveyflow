@@ -1085,6 +1085,27 @@ Câu `answer_type: "ranking"` (PVV xếp hạng N items) **mặc định luôn t
 
 > ⚠️ Block `significance_test` ở cấp trên (nếu còn trong file cũ) bị **bỏ qua hoàn toàn**. Sig config chỉ đọc từ `tables[]`.
 
+### Trọng số (weight) — field `"weight"` cấp table
+
+```json
+{ "title": "...", "sub_title": "Weighted", "weight": "w_total", "tables": [...], "banner": [...], "stub": [...] }
+```
+
+- `"weight"` = **tên cột trọng số**. Pipeline tìm cột này trong `rawdata.csv` trước; không có thì đọc
+  `output/SURVEY_NAME/data/weights.csv` (2 cột: `task_id` + cột trọng số, ghép theo `task_id`).
+  **Nên dùng `weights.csv`** — `rawdata.csv` bị sinh lại mỗi lần ingest lại nên cột thêm tay sẽ mất.
+- Mọi respondent của table phải có trọng số ≥ 0 (0 = không tính vào số có weight nhưng vẫn đếm ở base thật).
+  Thiếu / không phải số / âm / trùng `task_id` → pipeline **báo lỗi và dừng**, kèm vài `task_id` lỗi.
+- Áp dụng cho **mọi** đường tính: count, %, net/group (MA đếm mỗi người 1 lần), mean/std/se, NPS, NUM,
+  multiplenumber, ranking, matrix, `row_group`, `custom_ref`, `banner_matrix`, horizontal matrix. Min/max giữ giá trị thật.
+- Mỗi block có 2 dòng base: **Unweighted base** (số người thật — dòng header của block, cũng là N trong
+  `chart_data.json`/appendix PPTX) và **Weighted base**. Sheet Count hiện count đã weight (làm tròn số nguyên).
+- Sig: % / mean đã weight; phương sai Taylor linearization `Var = n/(n−1) · Σw²(y−ȳ)²/(Σw)²` (n = người thật),
+  Welch t-test với df Satterthwaite. `min_base` xét trên **số người thật**. Kết quả không phụ thuộc thang
+  trọng số (nhân mọi weight với cùng 1 số → sig không đổi). Dòng chú thích sheet ghi "Weighted by: …".
+- Không có `"weight"` → bảng không trọng số, giống hệt trước (1 dòng "Base").
+- Chưa có công cụ **tạo** trọng số (rim weighting) — `weights.csv` phải được tạo sẵn.
+
 ---
 
 ## Auto-generate datatable.json rules

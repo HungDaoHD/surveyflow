@@ -13,7 +13,9 @@ from openpyxl.utils import get_column_letter
 
 from surveyflow.core.base import Step
 from surveyflow.steps.table.banner_builder import BannerColumn, build_banner, nest_banner_with_matrix_rows, _letter, eval_filter
-from surveyflow.steps.table.table_generator import StubBlock, StubRow, RowGroupBlock, RankingBlock, compute_table
+from surveyflow.steps.table.table_generator import (
+    StubBlock, StubRow, RowGroupBlock, RankingBlock, WEIGHT_COL, compute_table,
+)
 from surveyflow.steps.table.sig_test import (
     DEFAULT_MIN_BASE, DEFAULT_SIG_TOTAL, SigOptions, describe as sig_describe, validate_sheet_sig,
 )
@@ -57,7 +59,7 @@ def _brd(thick_left: bool = False, thick_bottom: bool = False) -> Border:
 
 _BORDER = _brd()   # plain thin border (backwards-compat alias)
 
-_STAT_TYPES = {"mean", "std", "se", "nps"}
+_STAT_TYPES = {"mean", "std", "se", "nps", "base_weighted"}
 
 # ── Cell helpers ───────────────────────────────────────────────────────────────
 
@@ -209,6 +211,72 @@ def _sig_config_from_tables(cfg: dict, tag: str = "") -> dict:
     return {"enabled": True, "levels": sorted(levels), **chosen}
 
 
+# ── Weighting ──────────────────────────────────────────────────────────────────
+
+WEIGHTS_FILE = "weights.csv"
+ID_COL = "task_id"
+
+
+class WeightConfigError(ValueError):
+    """Invalid or missing weights for a table's "weight" setting."""
+
+
+def _attach_weight(df: pd.DataFrame, weight: str | None, data_dir: str | None,
+                   tag: str = "", _cache: dict | None = None) -> pd.DataFrame:
+    """Return *df* with the table's weights in the hidden column WEIGHT_COL.
+
+    ``weight`` (datatable.json, table level) names a weight column. It is read
+    from rawdata.csv when that column exists there, otherwise from
+    ``<data_dir>/weights.csv`` joined on ``task_id`` — a separate file, so the
+    weights survive re-ingestion (rawdata.csv is regenerated from QMe data).
+    Every respondent of the table must have a weight ≥ 0 (0 = excluded from
+    every weighted figure but still counted in "Unweighted base").
+    """
+    if not weight:
+        return df.drop(columns=[WEIGHT_COL]) if WEIGHT_COL in df.columns else df
+    pfx = f"{tag} — " if tag else ""
+
+    if weight in df.columns:
+        w = pd.to_numeric(df[weight], errors="coerce")
+        source = "rawdata.csv"
+    else:
+        path = Path(data_dir or ".") / WEIGHTS_FILE
+        cache = _cache if _cache is not None else {}
+        if str(path) not in cache:
+            if not path.exists():
+                raise WeightConfigError(
+                    f"{pfx}weight '{weight}': column not in rawdata.csv and {path} not found. "
+                    f"Create {WEIGHTS_FILE} with columns '{ID_COL}' and '{weight}'.")
+            cache[str(path)] = pd.read_csv(path, dtype={ID_COL: str}, encoding="utf-8-sig")
+        wdf = cache[str(path)]
+        if ID_COL not in wdf.columns or weight not in wdf.columns:
+            raise WeightConfigError(
+                f"{pfx}{path} must have columns '{ID_COL}' and '{weight}', "
+                f"found {list(wdf.columns)}")
+        if ID_COL not in df.columns:
+            raise WeightConfigError(f"{pfx}rawdata.csv has no '{ID_COL}' column to join weights on")
+        dup = wdf[ID_COL][wdf[ID_COL].duplicated()].unique()
+        if len(dup):
+            raise WeightConfigError(
+                f"{pfx}{path}: duplicated {ID_COL} {list(dup[:10])}")
+        lookup = pd.to_numeric(wdf.set_index(ID_COL)[weight], errors="coerce")
+        w = df[ID_COL].astype(str).map(lookup)
+        source = str(path)
+
+    bad = w.isna() | (w < 0)
+    if bad.any():
+        ids = (df.loc[bad, ID_COL].astype(str).tolist()[:10]
+               if ID_COL in df.columns else df.index[bad].tolist()[:10])
+        raise WeightConfigError(
+            f"{pfx}weight '{weight}' ({source}): {int(bad.sum())} respondent(s) of this "
+            f"table have a missing, non-numeric or negative weight, e.g. {ID_COL} {ids}")
+    if float(w.sum()) <= 0:
+        raise WeightConfigError(f"{pfx}weight '{weight}': all weights are 0")
+    logger.info("%sweighted by '%s' from %s (n=%d, sum of weights=%.2f)",
+                pfx, weight, source, len(w), float(w.sum()))
+    return df.assign(**{WEIGHT_COL: w.astype(float)})
+
+
 # ── Sheet writer ───────────────────────────────────────────────────────────────
 
 def _write_sheet(
@@ -223,6 +291,7 @@ def _write_sheet(
     # sig legend comes from the sheet definition (the marks themselves were
     # computed once per table item — see _sig_config_from_tables)
     sig_opts = SigOptions.from_config({**_sheet_sig_options(table_cfg), "enabled": show_sig})
+    weight_var = config.get("weight") or None
 
     _dec = table_cfg.get("decimal")
     pct_fmt = "0%" if _dec is None or _dec == 0 else ("0." + "0" * int(_dec) + "%")
@@ -257,12 +326,15 @@ def _write_sheet(
         ws.row_dimensions[2].height = 5
 
     # ── Row 3: cell content info ─────────────────────────────────────
-    _set(ws, 3, 1, f"Cell content: {cell_content}", font=_NORMAL)
+    _info = f"Cell content: {cell_content}"
+    if weight_var:
+        _info += f"    |    Weighted by: {weight_var}"
+    _set(ws, 3, 1, _info, font=_NORMAL)
     ws.row_dimensions[3].height = 16
 
     # ── Row 4: sig test info (method + levels) ───────────────────────
     if show_sig:
-        _set(ws, 4, 1, sig_describe(sig_opts), font=_NORMAL)
+        _set(ws, 4, 1, sig_describe(sig_opts, weight=weight_var), font=_NORMAL)
     ws.row_dimensions[4].height = 16
 
     # ── Row 5: banner GROUP labels ───────────────────────────────────
@@ -382,7 +454,8 @@ def _write_sheet(
              font=hdr_font, fill=hdr_fill, align=_L, border=_brd(thick_bottom=True))
         _set(ws, cur, 3, "Code",
              font=hdr_font, fill=hdr_fill, align=_C, border=_brd(thick_bottom=True))
-        _set(ws, cur, 4, "Base" if base_row else "",
+        _has_wbase = any(r.row_type == "base_weighted" for r in block.rows)
+        _set(ws, cur, 4, ("Unweighted base" if _has_wbase else "Base") if base_row else "",
              font=hdr_font, fill=hdr_fill, align=_L, border=_brd(thick_bottom=True))
 
         for i, slot in enumerate(slots):
@@ -457,8 +530,12 @@ def _write_sheet(
                     else stub_row.counts.get(bc_idx)
                 )
 
-                if cell_content == "count" and not _computed_stat:
-                    val = int(raw) if raw is not None else 0
+                if stub_row.row_type == "base_weighted":
+                    val = round(float(stub_row.values.get(bc_idx, 0.0)))
+                    fmt = "0"
+                    fnt = _DARK_BOLD
+                elif cell_content == "count" and not _computed_stat:
+                    val = int(round(float(raw))) if raw is not None else 0
                     fmt = "0"
                     fnt = _DARK_BOLD if is_stat else (_BOLD if is_group else _NORMAL)
                 elif stub_row.row_type in ("percent", "group"):
@@ -647,6 +724,10 @@ class TableStep(Step):
                 logger.info("%s — table filter: %d/%d respondents", tag, len(table_df), len(df))
             else:
                 table_df = df
+
+            # Table-level weighting (datatable.json "weight") — see _attach_weight.
+            table_df = _attach_weight(table_df, cfg.get("weight"), context.get("data_dir"),
+                                      tag, context.setdefault("_weights_cache", {}))
 
             sig_config = _sig_config_from_tables(cfg, tag)
 
@@ -904,7 +985,8 @@ class TableStep(Step):
             row_type  = d.get("row_type", "percent"),
             code      = d.get("code"),
             values    = {i: float(v) for i, v in enumerate(values_arr)},
-            counts    = {i: int(v)   for i, v in enumerate(counts_arr)},
+            counts    = {i: (int(v) if float(v).is_integer() else float(v))
+                         for i, v in enumerate(counts_arr)},
             sig_marks = {i: s for i, s in enumerate(sig_arr) if s},
         )
 

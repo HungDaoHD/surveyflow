@@ -1,6 +1,8 @@
 """Compute cross-tabulation blocks for the data table."""
 from __future__ import annotations
 
+import contextlib
+import contextvars
 from dataclasses import dataclass, field
 import logging
 import re
@@ -196,6 +198,12 @@ def _quantile_num_groups(values: pd.Series, n_quantiles: int) -> list[tuple[list
 # Values and sig_marks are keyed by column INDEX (int) for uniqueness,
 # because letters reset to A in every banner group.
 
+def _count_out(v) -> "int | float":
+    """int for real counts, 2-decimal float for weighted counts."""
+    v = float(v)
+    return int(v) if v.is_integer() else round(v, 2)
+
+
 @dataclass
 class StubRow:
     label: str
@@ -215,7 +223,7 @@ class StubRow:
             "row_type": self.row_type,
             "code":     self.code,
             "values":   [round(float(self.values.get(i, 0.0)), 4) for i in range(n)],
-            "counts":   [int(self.counts.get(i, 0)) for i in range(n)],
+            "counts":   [_count_out(self.counts.get(i, 0)) for i in range(n)],
         }
         if any(sig):
             out["sig_marks"] = sig
@@ -279,6 +287,109 @@ class RankingBlock:
         }
 
 
+# ── Weighting ──────────────────────────────────────────────────────────────────
+# A weighted table carries its respondent weights in the hidden df column
+# WEIGHT_COL (attached by TableStep from datatable.json "weight"). Every count
+# helper below sums that column instead of counting rows, and every mean /
+# std / se uses the weighted formulas — so the whole engine is weighted just by
+# the column being present. _unweighted() switches it off temporarily (used for
+# the "Unweighted base" row, i.e. the real number of respondents).
+
+WEIGHT_COL = "__sf_weight__"
+_FORCE_UNWEIGHTED: contextvars.ContextVar = contextvars.ContextVar(
+    "surveyflow_force_unweighted", default=False)
+
+
+def _weights(sub: pd.DataFrame) -> "pd.Series | None":
+    """Weights of *sub*'s rows, or None for an unweighted table."""
+    if _FORCE_UNWEIGHTED.get() or WEIGHT_COL not in sub.columns:
+        return None
+    return sub[WEIGHT_COL]
+
+
+def _is_weighted(df: pd.DataFrame) -> bool:
+    return WEIGHT_COL in df.columns
+
+
+@contextlib.contextmanager
+def _unweighted():
+    tok = _FORCE_UNWEIGHTED.set(True)
+    try:
+        yield
+    finally:
+        _FORCE_UNWEIGHTED.reset(tok)
+
+
+def _wsum(sub: pd.DataFrame, cond: pd.Series) -> "int | float":
+    """Number of rows where *cond* is True — or their weight sum when weighted."""
+    if len(cond) == 0:
+        return 0
+    cond = cond.fillna(False).astype(bool)
+    w = _weights(sub)
+    if w is None:
+        return int(cond.sum())
+    return float(w[cond].sum())
+
+
+def _wdesc(x: pd.Series, sub: pd.DataFrame) -> "tuple[float, float, float]":
+    """(mean, std, standard error) of the numeric values *x* (index aligned to
+    *sub*; NaN dropped). Weighted: mean = Σwx/Σw, std = √(Σw(x-m)²/Σw · n/(n-1)),
+    SE by Taylor linearization √(n/(n-1) · Σw²(x-m)²) / Σw — all reduce to the
+    usual sample formulas when every weight is 1."""
+    x = pd.to_numeric(x, errors="coerce").dropna()
+    n = len(x)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    w = _weights(sub)
+    if w is None:
+        m = float(x.mean())
+        sd = float(x.std(ddof=1)) if n > 1 else 0.0
+        return m, sd, sd / np.sqrt(n)
+    ww = w.loc[x.index].to_numpy(dtype=float)
+    xv = x.to_numpy(dtype=float)
+    sw = ww.sum()
+    if sw <= 0:
+        return 0.0, 0.0, 0.0
+    m = float((ww * xv).sum() / sw)
+    if n < 2:
+        return m, 0.0, 0.0
+    sd = float(np.sqrt((ww * (xv - m) ** 2).sum() / sw * n / (n - 1)))
+    se = float(np.sqrt(n / (n - 1) * ((ww ** 2) * (xv - m) ** 2).sum()) / sw)
+    return m, sd, se
+
+
+class _Bases(dict):
+    """{banner_idx: base} (weighted when the table is weighted) plus
+    ``.unweighted`` — the real respondent counts for the "Unweighted base" row."""
+    unweighted: dict
+
+
+def _bases(fn, idxs, df: pd.DataFrame) -> _Bases:
+    b = _Bases({i: fn(i) for i in idxs})
+    if _is_weighted(df):
+        with _unweighted():
+            b.unweighted = {i: fn(i) for i in idxs}
+    else:
+        b.unweighted = dict(b)
+    return b
+
+
+def _base_rows(bases: dict, df: pd.DataFrame) -> "list[StubRow]":
+    """Base row(s) for a block. Unweighted table: one "Base" row. Weighted
+    table: "Unweighted base" (row_type "base" — real respondents, also what
+    chart_data/appendix show as N) + "Weighted base" (row_type "base_weighted")."""
+    unw = getattr(bases, "unweighted", None)
+    if not _is_weighted(df) or unw is None:
+        return [StubRow(label="Base", row_type="base", counts=dict(bases),
+                        values={i: float(v) for i, v in bases.items()})]
+    return [
+        StubRow(label="Unweighted base", row_type="base", counts=dict(unw),
+                values={i: float(v) for i, v in unw.items()}),
+        StubRow(label="Weighted base", row_type="base_weighted", counts=dict(bases),
+                values={i: float(v) for i, v in bases.items()}),
+    ]
+
+
 # ── Significance test ──────────────────────────────────────────────────────────
 
 def _binary_array(sub: pd.DataFrame, col: str, code: str, atype: str) -> np.ndarray:
@@ -323,7 +434,7 @@ def _compute_sig_for_col(
     opts = SigOptions.from_config(sig_config)
     if not opts.enabled or not codes or col not in df.columns:
         return {c: {i: "" for i in range(len(banner_cols))} for c in codes}
-    sampler = indicator_sampler(df[col], [{float(c)} for c in codes])
+    sampler = indicator_sampler(df[col], [{float(c)} for c in codes], _weights(df))
     marks = run_sig(banner_cols, opts, sampler, len(codes))
     return dict(zip(codes, marks))
 
@@ -340,7 +451,7 @@ def _compute_sig_group(
     opts = SigOptions.from_config(sig_config)
     if not opts.enabled or not group_codes or col not in df.columns:
         return {}
-    sampler = indicator_sampler(df[col], [{float(c) for c in group_codes}])
+    sampler = indicator_sampler(df[col], [{float(c) for c in group_codes}], _weights(df))
     return run_sig(banner_cols, opts, sampler, 1)[0]
 
 
@@ -362,20 +473,22 @@ def _compute_sig_ma_group(
     sel = [cm[c] for c in group_codes if c in cm and cm[c] in df.columns]
     if not all_cols or not sel:
         return {}
-    return run_sig(banner_cols, opts, ma_union_sampler(df[all_cols], sel), 1)[0]
+    return run_sig(banner_cols, opts, ma_union_sampler(df[all_cols], sel, _weights(df)), 1)[0]
 
 
 def _compute_sig_mean(
     values: pd.Series,
     banner_cols: list[BannerColumn],
     sig_config: dict,
+    df: "pd.DataFrame | None" = None,
 ) -> dict[int, str]:
     """Sig marks for a mean row. *values* = per-respondent score aligned to
     df (factor-mapped code for SA, raw value for NUM); NaN = not answered."""
     opts = SigOptions.from_config(sig_config)
     if not opts.enabled:
         return {}
-    return run_sig(banner_cols, opts, value_sampler(values), 1)[0]
+    w = _weights(df) if df is not None else None
+    return run_sig(banner_cols, opts, value_sampler(values, w), 1)[0]
 
 
 def _compute_sig_paired_mode(
@@ -404,7 +517,7 @@ def _compute_sig_paired_mode(
         col = col_fn(bc)
         if col is None or col not in df.columns:
             continue
-        samplers[i] = indicator_sampler(df[col], targets)
+        samplers[i] = indicator_sampler(df[col], targets, _weights(df))
 
     marks = run_sig(
         banner_cols, opts,
@@ -436,24 +549,23 @@ def _build_row_col_map(q_meta: dict) -> dict[str, str]:
     return result
 
 
-def _base_count_ma(sub: pd.DataFrame, rawdata_cols: list) -> int:
-    """Base count for binary-format MA: rows where any binary column is non-NaN."""
+def _base_count_ma(sub: pd.DataFrame, rawdata_cols: list) -> "int | float":
+    """Base for binary-format MA: rows where any binary column is non-NaN."""
     cols = [c for c in rawdata_cols if c in sub.columns]
     if not cols:
         return 0
-    return int(sub[cols].notna().any(axis=1).sum())
+    return _wsum(sub, sub[cols].notna().any(axis=1))
 
 
-def _code_count_ma(sub: pd.DataFrame, rawdata_cols: list, code: str) -> int:
-    """Count rows selecting *code* in binary-format MA (column == 1).
-    Uses _ma_col_map for O(1) lookup instead of linear endswith scan."""
+def _code_count_ma(sub: pd.DataFrame, rawdata_cols: list, code: str) -> "int | float":
+    """Rows selecting *code* in binary-format MA (column == 1)."""
     col = _ma_col_map(rawdata_cols).get(code)
     if col is None or col not in sub.columns:
         return 0
-    return int((pd.to_numeric(sub[col], errors="coerce") == 1).sum())
+    return _wsum(sub, pd.to_numeric(sub[col], errors="coerce") == 1)
 
 
-def _code_count_ma_union(sub: pd.DataFrame, rawdata_cols: list, codes: list[str]) -> int:
+def _code_count_ma_union(sub: pd.DataFrame, rawdata_cols: list, codes: list[str]) -> "int | float":
     """Respondents selecting ANY of *codes* in binary-format MA (net/combine
     rows). Counts each respondent once — summing per-code counts would count
     a respondent who picked 2 codes of the net twice."""
@@ -461,51 +573,54 @@ def _code_count_ma_union(sub: pd.DataFrame, rawdata_cols: list, codes: list[str]
     cols = [cm[c] for c in codes if c in cm and cm[c] in sub.columns]
     if not cols:
         return 0
-    return int((sub[cols].apply(pd.to_numeric, errors="coerce") == 1).any(axis=1).sum())
+    return _wsum(sub, (sub[cols].apply(pd.to_numeric, errors="coerce") == 1).any(axis=1))
 
 
 # ── Count helpers ──────────────────────────────────────────────────────────────
+# All return a respondent count, or a weight sum on weighted tables (_wsum).
 
-def _safe_sum(series: pd.Series) -> int:
-    """Sum a boolean series to int, safe against empty pd.StringDtype returning ''."""
-    if len(series) == 0:
+def _base_count(sub: pd.DataFrame, col: str) -> "int | float":
+    s_ = sub[col]
+    if len(s_) == 0:
         return 0
-    try:
-        return int(series.sum())
-    except (ValueError, TypeError):
-        return 0
+    return _wsum(sub, s_.notna() & (s_.astype(str).str.strip() != ""))
 
 
-def _base_count(sub: pd.DataFrame, col: str) -> int:
-    s = sub[col]
-    if len(s) == 0:
-        return 0
-    return int((s.notna() & (s.astype(str).str.strip() != "")).sum())
+def _code_count_sc(sub: pd.DataFrame, col: str, code: str) -> "int | float":
+    return _wsum(sub, pd.to_numeric(sub[col], errors="coerce") == int(code))
 
 
-def _code_count_sc(sub: pd.DataFrame, col: str, code: str) -> int:
-    return _safe_sum(pd.to_numeric(sub[col], errors="coerce") == int(code))
-
-
-def _code_counts_sc_batch(sub: pd.DataFrame, col: str, codes: list[str]) -> dict[str, int]:
-    """Count all SA codes in one value_counts pass (vs. one scan per code)."""
+def _code_counts_sc_batch(sub: pd.DataFrame, col: str, codes: list[str]) -> "dict[str, int | float]":
+    """Count all SA codes in one value_counts / groupby pass."""
     if col not in sub.columns:
         return {c: 0 for c in codes}
-    vc = pd.to_numeric(sub[col], errors="coerce").value_counts()
-    return {code: int(vc.get(int(code), 0)) for code in codes}
+    num = pd.to_numeric(sub[col], errors="coerce")
+    w = _weights(sub)
+    if w is None:
+        vc = num.value_counts()
+        return {code: int(vc.get(int(code), 0)) for code in codes}
+    ws = w.groupby(num).sum()
+    return {code: float(ws.get(int(code), 0.0)) for code in codes}
 
 
-def _code_counts_ma_batch(sub: pd.DataFrame, rawdata_cols: list, codes: list[str]) -> dict[str, int]:
-    """Count all MA codes in one vectorized .sum() (vs. one column sum per code)."""
+def _code_counts_ma_batch(sub: pd.DataFrame, rawdata_cols: list, codes: list[str]) -> "dict[str, int | float]":
+    """Count all MA codes in one vectorized sum."""
     cm = _ma_col_map(rawdata_cols)
     result = {code: 0 for code in codes}
     pairs = [(code, cm[code]) for code in codes if code in cm and cm[code] in sub.columns]
     if not pairs:
         return result
     sel_cols = [col for _, col in pairs]
-    col_sums = (sub[sel_cols].apply(pd.to_numeric, errors="coerce").fillna(0) == 1).sum()
-    for code, col in pairs:
-        result[code] = int(col_sums[col])
+    hits = sub[sel_cols].apply(pd.to_numeric, errors="coerce").fillna(0) == 1
+    w = _weights(sub)
+    if w is None:
+        col_sums = hits.sum()
+        for code, col in pairs:
+            result[code] = int(col_sums[col])
+    else:
+        col_sums = hits.mul(w, axis=0).sum()
+        for code, col in pairs:
+            result[code] = float(col_sums[col])
     return result
 
 
@@ -514,46 +629,43 @@ def _code_counts_ma_batch(sub: pd.DataFrame, rawdata_cols: list, codes: list[str
 # rawdata_columns[1] = Rank 2, …). Each cell holds the integer choice code for
 # that rank, or NaN when the respondent did not rank to that depth.
 
-def _base_count_rank_at(sub: pd.DataFrame, rank_cols: list[str], n: int) -> int:
-    """Count rows where the respondent gave at least *n* rank positions (col n-1 is non-NaN)."""
+def _base_count_rank_at(sub: pd.DataFrame, rank_cols: list[str], n: int) -> "int | float":
+    """Rows where the respondent gave at least *n* rank positions (col n-1 is non-NaN)."""
     if n < 1 or n > len(rank_cols):
         return 0
     col = rank_cols[n - 1]
     if col not in sub.columns:
         return 0
-    return int(sub[col].notna().sum())
+    return _wsum(sub, sub[col].notna())
 
 
-def _code_count_rank_at(sub: pd.DataFrame, rank_cols: list[str], code: str, position: int) -> int:
-    """Count rows where the choice at rank *position* (1-based) equals *code*."""
+def _code_count_rank_at(sub: pd.DataFrame, rank_cols: list[str], code: str, position: int) -> "int | float":
+    """Rows where the choice at rank *position* (1-based) equals *code*."""
     if position < 1 or position > len(rank_cols):
         return 0
     col = rank_cols[position - 1]
     if col not in sub.columns:
         return 0
-    return int((pd.to_numeric(sub[col], errors="coerce") == int(code)).sum())
+    return _wsum(sub, pd.to_numeric(sub[col], errors="coerce") == int(code))
 
 
-def _base_count_rank_any(sub: pd.DataFrame, rank_cols: list[str]) -> int:
-    """Count rows where the respondent ranked at least one choice (any rank column non-NaN)."""
+def _base_count_rank_any(sub: pd.DataFrame, rank_cols: list[str]) -> "int | float":
+    """Rows where the respondent ranked at least one choice (any rank column non-NaN)."""
     cols = [c for c in rank_cols if c in sub.columns]
     if not cols:
         return 0
-    return int(sub[cols].notna().any(axis=1).sum())
+    return _wsum(sub, sub[cols].notna().any(axis=1))
 
 
-def _code_count_rank_any(sub: pd.DataFrame, rank_cols: list[str], code: str) -> int:
-    """Count rows where *code* appears at ANY rank position."""
+def _code_count_rank_any(sub: pd.DataFrame, rank_cols: list[str], code: str) -> "int | float":
+    """Rows where *code* appears at ANY rank position."""
     cols = [c for c in rank_cols if c in sub.columns]
     if not cols:
         return 0
     v = int(code)
-    return int(
-        (pd.concat(
-            [pd.to_numeric(sub[c], errors="coerce") for c in cols],
-            axis=1,
-        ) == v).any(axis=1).sum()
-    )
+    return _wsum(sub, (pd.concat(
+        [pd.to_numeric(sub[c], errors="coerce") for c in cols], axis=1,
+    ) == v).any(axis=1))
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -710,22 +822,18 @@ def _compute_row_group(
             req_stats = item.get("stats", ["base", "percent"])
             rg_groups = [g for g in item.get("groups", []) if not g.get("hidden", False)]
 
-            sub_bases: dict[int, int] = {
-                i: (_base_count_ma(sub_dfs[i], sub_raw_cols) if is_sub_ma
-                    else _base_count(sub_dfs[i], sub_col))
-                for i in range(nb)
-            }
+            sub_bases = _bases(
+                lambda i: (_base_count_ma(sub_dfs[i], sub_raw_cols) if is_sub_ma
+                    else _base_count(sub_dfs[i], sub_col)),
+                range(nb), df,
+            )
 
             sub_rows: list[StubRow] = []
             for stat in DEFAULT_STATS_ORDER:
                 if stat not in req_stats:
                     continue
                 if stat == "base":
-                    sub_rows.append(StubRow(
-                        label="Base", row_type="base",
-                        counts=dict(sub_bases),
-                        values={i: float(v) for i, v in sub_bases.items()},
-                    ))
+                    sub_rows.extend(_base_rows(sub_bases, df))
                 elif stat == "percent" and col_choices:
                     _choices_cfg_rg = item.get("choices", [])
                     _scodes = sorted(col_choices.keys(), key=lambda x: int(x))
@@ -913,17 +1021,14 @@ def compute_table(
                 logger.warning("%s custom_ref '%s' not found in _custom_defs — skipping", _pfx, ref_name)
                 continue
             # Base = all respondents per banner column
-            cr_bases: dict[int, int] = {i: int(bc.mask.sum()) for i, bc in enumerate(banner_cols)}
+            cr_bases = _bases(lambda i: _wsum(df, banner_cols[i].mask),
+                              range(len(banner_cols)), df)
             cr_rows: list[StubRow] = []
             for stat in DEFAULT_STATS_ORDER:
                 if stat not in req_stats:
                     continue
                 if stat == "base":
-                    cr_rows.append(StubRow(
-                        label="Base", row_type="base",
-                        counts=dict(cr_bases),
-                        values={i: float(v) for i, v in cr_bases.items()},
-                    ))
+                    cr_rows.extend(_base_rows(cr_bases, df))
                 elif stat == "percent":
                     for choice in choices:
                         flt    = choice.get("filter", {})
@@ -931,7 +1036,7 @@ def compute_table(
                         cnts: dict[int, int]   = {}
                         pcts: dict[int, float] = {}
                         for i, bc in enumerate(banner_cols):
-                            cnt     = int((bc.mask & c_mask).sum())
+                            cnt     = _wsum(df, bc.mask & c_mask)
                             base    = cr_bases[i]
                             cnts[i] = cnt
                             pcts[i] = cnt / base if base else 0.0
@@ -988,22 +1093,18 @@ def compute_table(
             if not is_sub_ma and sub_col not in df.columns:
                 continue
 
-            sub_bases: dict[int, int] = {
-                i: (_base_count_ma(sub_dfs[i], sub_raw_cols) if is_sub_ma
-                    else _base_count(sub_dfs[i], sub_col))
-                for i in range(n)
-            }
+            sub_bases = _bases(
+                lambda i: (_base_count_ma(sub_dfs[i], sub_raw_cols) if is_sub_ma
+                    else _base_count(sub_dfs[i], sub_col)),
+                range(n), df,
+            )
             _sub_ref_groups = [g for g in sc.get("groups", []) if not g.get("hidden", False)]
             sub_rows: list[StubRow] = []
             for stat in DEFAULT_STATS_ORDER:
                 if stat not in req_stats:
                     continue
                 if stat == "base":
-                    sub_rows.append(StubRow(
-                        label="Base", row_type="base",
-                        counts=dict(sub_bases),
-                        values={i: float(v) for i, v in sub_bases.items()},
-                    ))
+                    sub_rows.extend(_base_rows(sub_bases, df))
                 elif stat == "percent" and col_choices:
                     _choices_cfg_sr = sc.get("choices", [])
                     _scodes = sorted(col_choices.keys(), key=lambda x: int(x))
@@ -1127,26 +1228,22 @@ def compute_table(
                     return _code_count_ma_union(sub_df, sm.get("rawdata_columns", []), codes)
                 return sum(_paired_cnt(sub_df, rc, c) for c in codes)
 
-            paired_bases: dict[int, int] = {}
-            for i, bc in enumerate(banner_cols):
+            def _paired_base_at(i: int):
+                bc = banner_cols[i]
                 if bc.matrix_row_code is not None:
-                    paired_bases[i] = _paired_base(sub_dfs[i], bc.matrix_row_code)
-                elif bc.matrix_row_codes is not None:
-                    paired_bases[i] = sum(_paired_base(sub_dfs[i], rc)
-                                          for rc in bc.matrix_row_codes)
-                else:
-                    paired_bases[i] = 0
+                    return _paired_base(sub_dfs[i], bc.matrix_row_code)
+                if bc.matrix_row_codes is not None:
+                    return sum(_paired_base(sub_dfs[i], rc) for rc in bc.matrix_row_codes)
+                return 0
+
+            paired_bases = _bases(_paired_base_at, range(len(banner_cols)), df)
 
             p_rows: list[StubRow] = []
             for stat in DEFAULT_STATS_ORDER:
                 if stat not in req_stats:
                     continue
                 if stat == "base":
-                    p_rows.append(StubRow(
-                        label="Base", row_type="base",
-                        counts=dict(paired_bases),
-                        values={i: float(v) for i, v in paired_bases.items()},
-                    ))
+                    p_rows.extend(_base_rows(paired_bases, df))
                 elif stat == "percent" and col_choices:
                     _p_scodes = sorted(col_choices.keys(), key=lambda x: int(x))
                     _choices_cfg_p = sc.get("choices", [])
@@ -1225,21 +1322,17 @@ def compute_table(
                 row_label    = sub_meta.get("row_label", sub_col)
                 if not is_sub_ma and sub_col not in df.columns:
                     continue
-                sub_bases: dict[int, int] = {
-                    i: (_base_count_ma(sub_dfs[i], sub_raw_cols) if is_sub_ma
-                        else _base_count(sub_dfs[i], sub_col))
-                    for i in range(n)
-                }
+                sub_bases = _bases(
+                    lambda i: (_base_count_ma(sub_dfs[i], sub_raw_cols) if is_sub_ma
+                        else _base_count(sub_dfs[i], sub_col)),
+                    range(n), df,
+                )
                 sub_rows: list[StubRow] = []
                 for stat in DEFAULT_STATS_ORDER:
                     if stat not in req_stats:
                         continue
                     if stat == "base":
-                        sub_rows.append(StubRow(
-                            label="Base", row_type="base",
-                            counts=dict(sub_bases),
-                            values={i: float(v) for i, v in sub_bases.items()},
-                        ))
+                        sub_rows.extend(_base_rows(sub_bases, df))
                     elif stat == "percent" and col_choices:
                         _choices_cfg_mx = sc.get("choices", [])
                         _scodes = sorted(col_choices.keys(), key=lambda x: int(x))
@@ -1342,13 +1435,15 @@ def compute_table(
                                 if _base == 0 or _sub_ma.empty:
                                     _mx_stat_vals[i] = 0.0
                                     continue
-                                _sels = _sub_ma.apply(pd.to_numeric, errors="coerce").fillna(0).clip(0, 1).sum(axis=1)
-                                _arr = _sels.to_numpy()
-                                _m = float(_arr.mean())
-                                _s = float(_arr.std(ddof=1)) if len(_arr) > 1 else 0.0
+                                _num_ma = _sub_ma.apply(pd.to_numeric, errors="coerce")
+                                _sels = _num_ma[_num_ma.notna().any(axis=1)].fillna(0).clip(0, 1).sum(axis=1)
+                                if len(_sels) == 0:
+                                    _mx_stat_vals[i] = 0.0
+                                    continue
+                                _m, _s, _se = _wdesc(_sels, sub_dfs[i])
                                 if stat == "mean":  _mx_stat_vals[i] = round(_m, 2)
                                 elif stat == "std": _mx_stat_vals[i] = round(_s, 2)
-                                elif stat == "se":  _mx_stat_vals[i] = round(_s / np.sqrt(len(_arr)), 2)
+                                elif stat == "se":  _mx_stat_vals[i] = round(_se, 2)
                                 elif stat == "min": _mx_stat_vals[i] = round(float(_sels.min()), 2)
                                 elif stat == "max": _mx_stat_vals[i] = round(float(_sels.max()), 2)
                             sub_rows.append(StubRow(
@@ -1384,11 +1479,10 @@ def compute_table(
                                 if len(_num) == 0:
                                     _mx_stat_vals[i] = 0.0
                                     continue
-                                _m = float(_num.mean())
-                                _s = float(_num.std(ddof=1)) if len(_num) > 1 else 0.0
+                                _m, _s, _se = _wdesc(_num, sub_dfs[i])
                                 if stat == "mean":  _mx_stat_vals[i] = round(_m, 2)
                                 elif stat == "std": _mx_stat_vals[i] = round(_s, 2)
-                                elif stat == "se":  _mx_stat_vals[i] = round(_s / np.sqrt(len(_num)), 2)
+                                elif stat == "se":  _mx_stat_vals[i] = round(_se, 2)
                                 elif stat == "min": _mx_stat_vals[i] = round(float(_num.min()), 2)
                                 elif stat == "max": _mx_stat_vals[i] = round(float(_num.max()), 2)
                             sub_rows.append(StubRow(
@@ -1423,20 +1517,16 @@ def compute_table(
 
             if mode == "any_rank":
                 # ── MA-style: each choice → % ranked at any position ──────
-                any_bases: dict[int, int] = {
-                    i: _base_count_rank_any(sub_dfs[i], rank_cols)
-                    for i in range(n)
-                }
+                any_bases = _bases(
+                    lambda i: _base_count_rank_any(sub_dfs[i], rank_cols),
+                    range(n), df,
+                )
                 any_rows: list[StubRow] = []
                 for stat in DEFAULT_STATS_ORDER:
                     if stat not in req_stats:
                         continue
                     if stat == "base":
-                        any_rows.append(StubRow(
-                            label="Base", row_type="base",
-                            counts=dict(any_bases),
-                            values={i: float(v) for i, v in any_bases.items()},
-                        ))
+                        any_rows.extend(_base_rows(any_bases, df))
                     elif stat == "percent":
                         for code in sorted_codes:
                             cnts: dict[int, int]   = {}
@@ -1468,20 +1558,16 @@ def compute_table(
                 # ── rank_dist: one StubBlock per rank position ────────────
                 rank_sub_blocks: list[StubBlock] = []
                 for rank_pos in range(1, max_pos + 1):
-                    rank_bases: dict[int, int] = {
-                        i: _base_count_rank_at(sub_dfs[i], rank_cols, rank_pos)
-                        for i in range(n)
-                    }
+                    rank_bases = _bases(
+                        lambda i: _base_count_rank_at(sub_dfs[i], rank_cols, rank_pos),
+                        range(n), df,
+                    )
                     rank_rows: list[StubRow] = []
                     for stat in DEFAULT_STATS_ORDER:
                         if stat not in req_stats:
                             continue
                         if stat == "base":
-                            rank_rows.append(StubRow(
-                                label="Base", row_type="base",
-                                counts=dict(rank_bases),
-                                values={i: float(v) for i, v in rank_bases.items()},
-                            ))
+                            rank_rows.extend(_base_rows(rank_bases, df))
                         elif stat == "percent":
                             for code in sorted_codes:
                                 cnts = {}
@@ -1528,12 +1614,12 @@ def compute_table(
             continue
 
         # base counts keyed by column index
-        bases: dict[int, int] = {
-            i: (_base_count_ma(sub_dfs[i], ma_raw_cols) if is_ma
+        bases = _bases(
+            lambda i: (_base_count_ma(sub_dfs[i], ma_raw_cols) if is_ma
                 else _base_count_ma(sub_dfs[i], mn_raw_cols) if is_mn
-                else _base_count(sub_dfs[i], q_col))
-            for i in range(n)
-        }
+                else _base_count(sub_dfs[i], q_col)),
+            range(n), df,
+        )
 
         # ── FT (freetext) question — dynamic choices auto-discovered from rawdata ──
         # Unique non-empty text values become percent rows (like SA with no predefined codes).
@@ -1544,18 +1630,14 @@ def compute_table(
             ft_rows: list[StubRow] = []
             for stat in req_stats:
                 if stat == "base":
-                    ft_rows.append(StubRow(
-                        label="Base", row_type="base",
-                        counts=dict(bases),
-                        values={i: float(v) for i, v in bases.items()},
-                    ))
+                    ft_rows.extend(_base_rows(bases, df))
                 elif stat == "percent":
                     for val in ft_unique:
                         cnts_ft: dict[int, int]   = {}
                         pcts_ft: dict[int, float] = {}
                         for i in range(n):
-                            sub_s   = sub_dfs[i][q_col].dropna().astype(str).str.strip()
-                            cnt     = int((sub_s == val).sum())
+                            cnt     = _wsum(sub_dfs[i], sub_dfs[i][q_col].astype(str).str.strip().eq(val)
+                                            & sub_dfs[i][q_col].notna())
                             cnts_ft[i] = cnt
                             pcts_ft[i] = cnt / bases[i] if bases[i] else 0.0
                         ft_rows.append(StubRow(
@@ -1592,18 +1674,14 @@ def compute_table(
                 if stat not in req_stats:
                     continue
                 if stat == "base":
-                    mn_rows.append(StubRow(
-                        label="Base", row_type="base",
-                        counts=dict(bases),
-                        values={i: float(v) for i, v in bases.items()},
-                    ))
+                    mn_rows.extend(_base_rows(bases, df))
                 elif stat == "percent":
                     for code in mn_codes:
                         col = mn_col_map.get(code)
                         cnts_mn: dict[int, int]   = {}
                         pcts_mn: dict[int, float] = {}
                         for i in range(n):
-                            cnt = (int(sub_dfs[i][col].notna().sum())
+                            cnt = (_wsum(sub_dfs[i], sub_dfs[i][col].notna())
                                    if col and col in sub_dfs[i].columns else 0)
                             cnts_mn[i] = cnt
                             pcts_mn[i] = cnt / bases[i] if bases[i] else 0.0
@@ -1624,7 +1702,9 @@ def compute_table(
                             if base == 0 or not col or col not in sub_dfs[i].columns:
                                 mn_stat_vals[i] = 0.0
                                 continue
-                            total = pd.to_numeric(sub_dfs[i][col], errors="coerce").fillna(0).sum()
+                            _vals = pd.to_numeric(sub_dfs[i][col], errors="coerce").fillna(0)
+                            _w = _weights(sub_dfs[i])
+                            total = (_vals * _w).sum() if _w is not None else _vals.sum()
                             mn_stat_vals[i] = round(float(total) / base, 2)
                         mn_rows.append(StubRow(
                             label=f"{STAT_LABELS['mean']} — {_clabel(choices_i18n, code)}",
@@ -1643,9 +1723,9 @@ def compute_table(
                             if len(numeric) == 0:
                                 mn_stat_vals[i] = 0.0
                                 continue
-                            _s = float(numeric.std(ddof=1)) if len(numeric) > 1 else 0.0
+                            _, _s, _se = _wdesc(numeric, sub_dfs[i])
                             if stat == "std": mn_stat_vals[i] = round(_s, 2)
-                            elif stat == "se":  mn_stat_vals[i] = round(_s / np.sqrt(len(numeric)), 2)
+                            elif stat == "se":  mn_stat_vals[i] = round(_se, 2)
                             elif stat == "min": mn_stat_vals[i] = round(float(numeric.min()), 2)
                             elif stat == "max": mn_stat_vals[i] = round(float(numeric.max()), 2)
                         mn_rows.append(StubRow(
@@ -1678,11 +1758,7 @@ def compute_table(
                 continue
 
             if stat == "base":
-                rows.append(StubRow(
-                    label="Base", row_type="base",
-                    counts=dict(bases),
-                    values={i: float(v) for i, v in bases.items()},
-                ))
+                rows.extend(_base_rows(bases, df))
 
             elif stat == "percent" and atype == "NUM":
                 # NUM has no predefined choices — each distinct numeric value
@@ -1710,7 +1786,7 @@ def compute_table(
                     cnts_: dict[int, int]   = {}
                     pcts_: dict[int, float] = {}
                     for i in range(n):
-                        cnt = int((pd.to_numeric(sub_dfs[i][q_col], errors="coerce") == val).sum())
+                        cnt = _wsum(sub_dfs[i], pd.to_numeric(sub_dfs[i][q_col], errors="coerce") == val)
                         cnts_[i] = cnt
                         pcts_[i] = cnt / bases[i] if bases[i] else 0.0
                     return StubRow(label=val_str, row_type="percent",
@@ -1722,7 +1798,7 @@ def compute_table(
                     g_pcts: dict[int, float] = {}
                     for i in range(n):
                         col_numeric = pd.to_numeric(sub_dfs[i][q_col], errors="coerce")
-                        cnt = int(col_numeric.isin(targets).sum())
+                        cnt = _wsum(sub_dfs[i], col_numeric.isin(targets))
                         g_cnts[i] = cnt
                         g_pcts[i] = cnt / bases[i] if bases[i] else 0.0
                     return StubRow(label=label, row_type="group", counts=g_cnts, values=g_pcts)
@@ -1881,13 +1957,15 @@ def compute_table(
                         if _base == 0 or _sub_ma.empty:
                             stat_vals[i] = 0.0
                             continue
-                        _sels = _sub_ma.apply(pd.to_numeric, errors="coerce").fillna(0).clip(0, 1).sum(axis=1)
-                        _arr = _sels.to_numpy()
-                        _m = float(_arr.mean())
-                        _s = float(_arr.std(ddof=1)) if len(_arr) > 1 else 0.0
+                        _num_ma = _sub_ma.apply(pd.to_numeric, errors="coerce")
+                        _sels = _num_ma[_num_ma.notna().any(axis=1)].fillna(0).clip(0, 1).sum(axis=1)
+                        if len(_sels) == 0:
+                            stat_vals[i] = 0.0
+                            continue
+                        _m, _s, _se = _wdesc(_sels, sub_dfs[i])
                         if stat == "mean":  stat_vals[i] = round(_m, 2)
                         elif stat == "std": stat_vals[i] = round(_s, 2)
-                        elif stat == "se":  stat_vals[i] = round(_s / np.sqrt(len(_arr)), 2)
+                        elif stat == "se":  stat_vals[i] = round(_se, 2)
                         elif stat == "min": stat_vals[i] = round(float(_sels.min()), 2)
                         elif stat == "max": stat_vals[i] = round(float(_sels.max()), 2)
                     rows.append(StubRow(
@@ -1935,14 +2013,13 @@ def compute_table(
                         if len(numeric) == 0:
                             stat_vals[i] = 0.0
                             continue
-                        m = float(numeric.mean())
-                        s = float(numeric.std(ddof=1)) if len(numeric) > 1 else 0.0
+                        m, s, se = _wdesc(numeric, sub_dfs[i])
                         if stat == "mean":
                             stat_vals[i] = round(m, 2)
                         elif stat == "std":
                             stat_vals[i] = round(s, 2)
                         elif stat == "se":
-                            stat_vals[i] = round(s / np.sqrt(len(numeric)), 2)
+                            stat_vals[i] = round(se, 2)
                         elif stat == "min":
                             stat_vals[i] = round(float(numeric.min()), 2)
                         elif stat == "max":
@@ -1955,7 +2032,7 @@ def compute_table(
                                 lambda v: np.nan if pd.isna(v)
                                 else mean_factor.get(str(int(v)), mean_factor.get(int(v)))
                             ).astype(float)
-                        mean_sig = _compute_sig_mean(_all, banner_cols, sig_config)
+                        mean_sig = _compute_sig_mean(_all, banner_cols, sig_config, df)
                     rows.append(StubRow(
                         label=STAT_LABELS[stat], row_type=stat,
                         counts={i: 0 for i in stat_vals},

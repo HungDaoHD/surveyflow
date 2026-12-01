@@ -98,7 +98,8 @@ def test_basic_letters_and_answerer_base(df):
     men = (df.Q1[df.gender == 1] == 1).astype(float).to_numpy()
     women = (df.Q1[(df.gender == 2) & df.Q1.notna()] == 1).astype(float).to_numpy()
     sampler = indicator_sampler(df.Q1, [{1.0}])
-    _, arr = sampler(1, df.gender == 2)
+    _, arr, w = sampler(1, df.gender == 2)
+    assert w is None
     assert len(arr) == len(women) == 160
     _, p = welch(men[:, None], women[:, None])
     assert p[0] < 0.05

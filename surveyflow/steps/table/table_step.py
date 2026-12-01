@@ -59,7 +59,10 @@ def _brd(thick_left: bool = False, thick_bottom: bool = False) -> Border:
 
 _BORDER = _brd()   # plain thin border (backwards-compat alias)
 
-_STAT_TYPES = {"mean", "std", "se", "nps", "base_weighted"}
+_STAT_TYPES = {"mean", "std", "se", "nps", "base_weighted",
+               "min", "max", "median", "q1", "q3"}
+# rows whose cells always show the computed value, also on a Count sheet
+_VALUE_ONLY_TYPES = ("mean", "std", "se", "nps", "min", "max", "median", "q1", "q3")
 
 # ── Cell helpers ───────────────────────────────────────────────────────────────
 
@@ -285,7 +288,9 @@ def _write_sheet(
     table_cfg: dict,
     banner_cols: list[BannerColumn],
     blocks: list[StubBlock | RowGroupBlock],
-) -> None:
+) -> "list[int]":
+    """Write one sheet. Returns the first row of every top-level block (same
+    order as *blocks*) — used for the Content sheet's hyperlinks."""
     cell_content = table_cfg.get("cell_content", "percentage")   # "count" | "percentage"
     show_sig     = table_cfg.get("show_sig", False)
     # sig legend comes from the sheet definition (the marks themselves were
@@ -478,7 +483,7 @@ def _write_sheet(
         for row_idx, stub_row in enumerate(data_rows):
             r           = cur
             is_stat     = stub_row.row_type in _STAT_TYPES
-            is_group    = stub_row.row_type == "group"
+            is_group    = stub_row.row_type in ("group", "calc")
             is_last_row = row_idx == n_data - 1
 
             _row_fill = (
@@ -523,7 +528,7 @@ def _write_sheet(
                         _set(ws, r, col, border=_brd(False, thick_bottom=is_last_row))
                     continue
 
-                _computed_stat = stub_row.row_type in ("mean", "std", "se", "nps")
+                _computed_stat = stub_row.row_type in _VALUE_ONLY_TYPES
                 raw = (
                     stub_row.values.get(bc_idx)
                     if (cell_content != "count" or _computed_stat)
@@ -538,7 +543,7 @@ def _write_sheet(
                     val = int(round(float(raw))) if raw is not None else 0
                     fmt = "0"
                     fnt = _DARK_BOLD if is_stat else (_BOLD if is_group else _NORMAL)
-                elif stub_row.row_type in ("percent", "group"):
+                elif stub_row.row_type in ("percent", "group", "calc"):
                     val = float(raw) if raw is not None else 0.0
                     fmt = pct_fmt
                     fnt = _BOLD if is_group else _NORMAL
@@ -557,7 +562,9 @@ def _write_sheet(
 
         return cur
 
+    block_rows: list[int] = []
     for block in blocks:
+        block_rows.append(cur)
 
         if isinstance(block, RowGroupBlock):
             # ── Section header row (navy, full width) ────────────────
@@ -594,6 +601,94 @@ def _write_sheet(
 
     # freeze panes
     ws.freeze_panes = ws.cell(row=DATA_START, column=DATA_COL)
+    return block_rows
+
+
+# ── Hide all-zero rows / columns (table-level options) ─────────────────────────
+
+_HIDEABLE_ROW_TYPES = ("percent", "group")
+
+
+def _drop_zero_rows(blocks: list) -> list:
+    """Remove percent/group rows whose count is 0 in every banner column
+    ("hide_zero_rows": true). Base, stat and formula rows are kept."""
+    def _clean(block):
+        if isinstance(block, (RowGroupBlock, RankingBlock)):
+            for sb in block.sub_blocks:
+                _clean(sb)
+            return
+        block.rows = [
+            r for r in block.rows
+            if r.row_type not in _HIDEABLE_ROW_TYPES
+            or any(float(v or 0) != 0 for v in r.counts.values())
+        ]
+    for b in blocks:
+        _clean(b)
+    return blocks
+
+
+def _drop_empty_columns(banner_cols: list[BannerColumn], df: pd.DataFrame) -> list[BannerColumn]:
+    """Remove banner columns with no respondent ("hide_zero_cols": true). The
+    global Total is always kept; letters are not reassigned, so sig marks and
+    "sig_pairs" keep referring to the same columns."""
+    kept = [bc for bc in banner_cols
+            if bc.is_total or bool(bc.mask.reindex(df.index, fill_value=False).any())]
+    if len(kept) < len(banner_cols):
+        logger.info("hide_zero_cols: %d empty banner column(s) hidden",
+                    len(banner_cols) - len(kept))
+    return kept
+
+
+# ── Content sheet ──────────────────────────────────────────────────────────────
+
+CONTENT_SHEET = "Content"
+
+
+def _block_title(block) -> "tuple[str, str]":
+    if isinstance(block, RowGroupBlock):
+        return block.row_code, block.row_label
+    return block.question_code, block.question_label
+
+
+def _write_content_sheet(ws, entries: list[dict]) -> None:
+    """Index of every table item and question, with one hyperlink per sheet
+    to the question's first row. *entries*: [{"cfg", "blocks",
+    "sheets": [(sheet_name, base_name, block_rows)]}]."""
+    ws.column_dimensions["A"].width = 6
+    ws.column_dimensions["B"].width = 24
+    ws.column_dimensions["C"].width = 14
+    ws.column_dimensions["D"].width = 70
+    _set(ws, 1, 1, "Content", font=Font(bold=True, size=13, color="1F4E79"), align=_L)
+    r = 3
+    link_font = Font(color="0563C1", underline="single")
+    for e in entries:
+        sheets = e["sheets"]
+        if not sheets:
+            continue
+        cfg = e["cfg"]
+        _set(ws, r, 1, _safe_str(cfg.get("sub_title") or cfg.get("title") or "Table"),
+             font=_WHITE_BOLD, fill=_F_GROUP, align=_L)
+        for j, (sheet_name, base_name, _) in enumerate(sheets):
+            c = ws.cell(row=r, column=5 + j, value=base_name)
+            c.hyperlink = f"#'{sheet_name}'!A1"
+            c.font, c.fill, c.alignment = _WHITE_BOLD, _F_GROUP, _C
+            ws.column_dimensions[get_column_letter(5 + j)].width = max(
+                ws.column_dimensions[get_column_letter(5 + j)].width or 0, 10)
+        r += 1
+        for k, block in enumerate(e["blocks"]):
+            code, label = _block_title(block)
+            _set(ws, r, 1, k + 1, font=_NORMAL, align=_C)
+            _set(ws, r, 3, _safe_str(code), font=_NORMAL, align=_L)
+            _set(ws, r, 4, _safe_str(label), font=_NORMAL, align=_L)
+            for j, (sheet_name, base_name, block_rows) in enumerate(sheets):
+                if k >= len(block_rows):
+                    continue
+                c = ws.cell(row=r, column=5 + j, value=base_name)
+                c.hyperlink = f"#'{sheet_name}'!A{block_rows[k]}"
+                c.font, c.alignment = link_font, _C
+            r += 1
+        r += 1
+    ws.freeze_panes = "A3"
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -771,6 +866,9 @@ class TableStep(Step):
                         tag,
                     )
 
+            if cfg.get("hide_zero_cols"):
+                banner_cols = _drop_empty_columns(banner_cols, table_df)
+
             # Feature 6: sig_direction — "rows" (compare brands, default) | "columns" (compare demographics per brand)
             sig_direction = cfg.get("sig_direction", "rows")
             sig_config["sig_direction"] = sig_direction
@@ -805,6 +903,8 @@ class TableStep(Step):
             )
             logger.info("%s — cross-tabs: %d blocks  (%.2fs)", tag, len(blocks),
                         time.perf_counter() - t0)
+            if cfg.get("hide_zero_rows"):
+                blocks = _drop_zero_rows(blocks)
 
             computed.append({
                 "orig_idx":   orig_idx,
@@ -869,6 +969,16 @@ class TableStep(Step):
         wb.remove(wb.active)
         used_sheet_names: set[str] = set()
 
+        # Content sheet (index with hyperlinks) — on by default; any table item
+        # with "content_sheet": false turns it off for the workbook.
+        want_content = all(item["cfg"].get("content_sheet", True) is not False
+                           for item in computed)
+        content_ws = None
+        content_entries: list[dict] = []
+        if want_content:
+            content_ws = wb.create_sheet(title=CONTENT_SHEET)
+            used_sheet_names.add(CONTENT_SHEET)
+
         for item in computed:
             cfg         = item["cfg"]
             banner_cols = item["banner_cols"]
@@ -878,6 +988,8 @@ class TableStep(Step):
             tables = cfg.get("tables", [
                 {"sheet": "Table", "cell_content": "percentage", "show_sig": False, "enabled": True}
             ])
+            entry = {"cfg": cfg, "blocks": blocks, "sheets": []}
+            content_entries.append(entry)
             for tbl in tables:
                 if not tbl.get("enabled", True):
                     continue
@@ -886,8 +998,12 @@ class TableStep(Step):
                 t0 = time.perf_counter()
                 logger.info("Writing sheet: %s …", sheet_name)
                 ws = wb.create_sheet(title=sheet_name)
-                _write_sheet(ws, cfg, tbl, banner_cols, blocks)
+                block_rows = _write_sheet(ws, cfg, tbl, banner_cols, blocks)
+                entry["sheets"].append((sheet_name, base_name, block_rows))
                 logger.info("  → %s done  (%.2fs)", sheet_name, time.perf_counter() - t0)
+
+        if content_ws is not None:
+            _write_content_sheet(content_ws, content_entries)
 
         output_path = str(out_dir / "datatable.xlsx")
         t0 = time.perf_counter()

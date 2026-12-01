@@ -31,7 +31,11 @@ STAT_LABELS: dict[str, str] = {
     "se":   "Standard Error",
     "min":  "Min",
     "max":  "Max",
+    "q1":     "Q1 (25%)",
+    "median": "Median",
+    "q3":     "Q3 (75%)",
 }
+DESC_STATS = ("mean", "std", "se", "min", "q1", "median", "q3", "max")
 
 # T2B/B2B are no longer distinct stat keywords -- they're defined as regular
 # "codes"-array group entries in a stub entry's "choices" (label "T2B"/"B2B",
@@ -39,7 +43,8 @@ STAT_LABELS: dict[str, str] = {
 # _render_unified_choices_rows). Any stub entry still using the legacy
 # "stats": ["t2b", "b2b"] + "t2b_codes"/"b2b_codes" keys is silently ignored --
 # those keywords are unrecognized and produce no row (no error either).
-DEFAULT_STATS_ORDER = ["base", "percent", "nps", "mean", "std", "se", "min", "max"]
+DEFAULT_STATS_ORDER = ["base", "percent", "nps", "mean", "std", "se",
+                       "min", "q1", "median", "q3", "max"]
 
 NUMERIC_TYPES = {"SA", "NUM", "multiplenumber"}
 
@@ -52,7 +57,8 @@ def _is_unified_choices(choices_cfg: list[dict]) -> bool:
     ``"codes"`` as group summaries and entries with ``"code"`` as individual
     rows.  When False the legacy ``groups`` + individual-``choices`` paths are used.
     """
-    return any("codes" in e and isinstance(e.get("codes"), list) for e in choices_cfg)
+    return any(("codes" in e and isinstance(e.get("codes"), list)) or "formula" in e
+               for e in choices_cfg)
 
 
 def _extract_factors_from_choices(choices_cfg: list[dict]) -> dict[str, float]:
@@ -103,11 +109,16 @@ def _render_unified_choices_rows(
         if code not in hidden_codes:
             result.append(pct_row_fn(code))
 
-    # 2. Group entries in choices_cfg order
+    # 2. Group and formula entries in choices_cfg order
+    formulas: list[tuple[int, dict]] = []
     for entry in choices_cfg:
-        if "codes" not in entry:
-            continue
         if entry.get("hidden", False):
+            continue
+        if "formula" in entry:
+            formulas.append((len(result), entry))
+            result.append(None)          # placeholder, filled below
+            continue
+        if "codes" not in entry:
             continue
         gc = [str(c) for c in entry.get("codes", []) if str(c) in avail_codes]
         if not gc:
@@ -116,6 +127,22 @@ def _render_unified_choices_rows(
         if entry.get("type", "combine") == "netted":
             for c in gc:
                 result.append(pct_row_fn(c))
+
+    # 3. Formula rows — may reference any code/group row of the block and any
+    #    earlier formula row, wherever they are listed.
+    if formulas:
+        by_label: dict = {}
+        by_code: dict = {}
+        for r in result:
+            if r is not None:
+                by_label.setdefault(r.label, r)
+                if r.code is not None:
+                    by_code.setdefault(str(r.code), r)
+        for pos, entry in formulas:
+            row = _formula_row(entry, by_label, by_code)
+            result[pos] = row
+            by_label.setdefault(row.label, row)
+        result = [r for r in result if r is not None]
 
     return result
 
@@ -356,6 +383,128 @@ def _wdesc(x: pd.Series, sub: pd.DataFrame) -> "tuple[float, float, float]":
     sd = float(np.sqrt((ww * (xv - m) ** 2).sum() / sw * n / (n - 1)))
     se = float(np.sqrt(n / (n - 1) * ((ww ** 2) * (xv - m) ** 2).sum()) / sw)
     return m, sd, se
+
+
+_QUANTILE_STATS = {"q1": 0.25, "median": 0.5, "q3": 0.75}
+
+
+def _wquantile(x: pd.Series, sub: pd.DataFrame, q: float) -> float:
+    """Quantile of *x* (index aligned to *sub*; NaN dropped).
+
+    Unweighted: linear interpolation between order statistics (numpy/pandas
+    default, = Excel QUARTILE.INC). Weighted: weights are rescaled to sum to
+    n (so the result does not depend on the weight scale), each value then
+    occupies a stretch of length w_k on the sorted "expanded" axis, and the
+    same rule is applied at position h = q·(n-1): x at floor(h) and ceil(h),
+    linearly interpolated. With every weight equal this is exactly the
+    unweighted rule. Zero-weight respondents are ignored."""
+    x = pd.to_numeric(x, errors="coerce").dropna()
+    if len(x) == 0:
+        return 0.0
+    w = _weights(sub)
+    v = x.to_numpy(dtype=float)
+    if w is None:
+        return float(np.quantile(v, q))
+    ww = w.loc[x.index].to_numpy(dtype=float)
+    keep = ww > 0
+    v, ww = v[keep], ww[keep]
+    if len(v) == 0:
+        return 0.0
+    order = np.argsort(v, kind="stable")
+    v, ww = v[order], ww[order]
+    if len(v) == 1:
+        return float(v[0])
+    n = len(v)
+    cum = np.cumsum(ww * (n / ww.sum()))
+
+    def _at(t: float) -> float:          # value at expanded index t (0-based)
+        k = int(np.searchsorted(cum, t, side="right"))
+        return float(v[min(k, n - 1)])
+
+    h = q * (n - 1)
+    lo = np.floor(h)
+    x_lo, x_hi = _at(lo), _at(np.ceil(h))
+    return x_lo + (h - lo) * (x_hi - x_lo)
+
+
+def _desc_stat(stat: str, x: pd.Series, sub: pd.DataFrame) -> float:
+    """One descriptive stat (mean/std/se/min/max/median/q1/q3) of *x*, rounded
+    to 2 decimals; weighted when *sub* carries weights (min/max stay real)."""
+    x = pd.to_numeric(x, errors="coerce").dropna()
+    if len(x) == 0:
+        return 0.0
+    if stat in _QUANTILE_STATS:
+        return round(_wquantile(x, sub, _QUANTILE_STATS[stat]), 2)
+    if stat == "min":
+        return round(float(x.min()), 2)
+    if stat == "max":
+        return round(float(x.max()), 2)
+    m, sd, se = _wdesc(x, sub)
+    return round({"mean": m, "std": sd, "se": se}[stat], 2)
+
+
+# ── Formula rows ("formula" entries in a stub's "choices") ─────────────────────
+
+_FORMULA_REF = re.compile(r"\[([^\[\]]+)\]")
+
+
+def _safe_arith(expr: str) -> float:
+    """Evaluate +, -, *, / and parentheses on numbers only (no names, calls or
+    attributes). Division by zero → 0."""
+    import ast
+    import operator as op
+    ops = {ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul, ast.Div: op.truediv}
+
+    def ev(node):
+        if isinstance(node, ast.Expression):
+            return ev(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            v = ev(node.operand)
+            return -v if isinstance(node.op, ast.USub) else v
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            a, b = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Div) and b == 0:
+                return 0.0
+            return ops[type(node.op)](a, b)
+        raise ValueError("only numbers, + - * / and parentheses are allowed")
+
+    return float(ev(ast.parse(expr, mode="eval")))
+
+
+def _formula_row(entry: dict, by_label: dict, by_code: dict) -> "StubRow":
+    """Row computed from other rows of the same block, e.g.
+    ``{"label": "T2B - B2B", "formula": "[T2B] - [B2B]"}``. ``[x]`` refers to a
+    row by its label (first match) or, failing that, by its choice code; the
+    formula is applied per banner column to the percentages (values) and,
+    separately, to the counts."""
+    formula = str(entry["formula"])
+    refs = _FORMULA_REF.findall(formula)
+    rows = {}
+    for ref in refs:
+        key = ref.strip()
+        row = by_label.get(key) or by_code.get(key)
+        if row is None:
+            raise ValueError(
+                f"formula '{formula}' ({entry.get('label', '')}): no row labelled or coded "
+                f"'{key}' in this block. Available labels: {list(by_label)[:20]}")
+        rows[ref] = row
+    cols = sorted({i for r in rows.values() for i in r.values}) or [0]
+
+    def _calc(i: int, attr: str) -> float:
+        expr = _FORMULA_REF.sub(
+            lambda m: f"({float(getattr(rows[m.group(1)], attr).get(i, 0.0))!r})", formula)
+        try:
+            return _safe_arith(expr)
+        except (SyntaxError, ValueError) as e:
+            raise ValueError(f"formula '{formula}': {e}") from None
+
+    return StubRow(
+        label=str(entry.get("label", formula)), row_type="calc",
+        counts={i: _calc(i, "counts") for i in cols},
+        values={i: _calc(i, "values") for i in cols},
+    )
 
 
 class _Bases(dict):
@@ -1001,6 +1150,31 @@ def compute_table(
 
     for q_idx, sc in enumerate(stub_configs, 1):
 
+        # ── per-stub filter: restrict THIS entry's respondents ────────────────
+        # Same filter syntax as the table-level "filter". Computed by re-running
+        # this one entry on the filtered respondents (banner masks narrowed to
+        # match), so base, %, stats and sig all use the filtered population.
+        if sc.get("filter"):
+            from dataclasses import replace as _dc_replace
+            from surveyflow.steps.table.banner_builder import eval_filter
+            fmask = eval_filter(df, sc["filter"], q_pos_to_meta, col_map).astype(bool)
+            logger.info("%s[%d/%d] stub filter: %d/%d respondents",
+                        _pfx, q_idx, total, int(fmask.sum()), len(df))
+            f_cols = [_dc_replace(bc, mask=bc.mask[fmask]) for bc in banner_cols]
+            sub_sc = {k: v for k, v in sc.items() if k not in ("filter", "filter_label")}
+            f_blocks = compute_table(
+                [sub_sc], f_cols, df[fmask], metadata, sig_config,
+                col_map=col_map, q_pos_to_meta=q_pos_to_meta, tag=tag,
+                custom_defs=custom_defs, lang=lang,
+            )
+            f_label = sc.get("filter_label")
+            if f_label:
+                for fb in f_blocks:
+                    if hasattr(fb, "question_label"):
+                        fb.question_label = f"{fb.question_label} (Base: {f_label})"
+            blocks.extend(f_blocks)
+            continue
+
         # ── row_group entry ───────────────────────────────────────────────────
         if sc.get("row_group"):
             grp_q = sc.get("items", [{}])[0].get("question", "row_group") if sc.get("items") else "row_group"
@@ -1422,7 +1596,7 @@ def compute_table(
                             counts={i: 0 for i in nps_vals}, values=nps_vals,
                         ))
 
-                    elif stat in ("mean", "std", "se", "min", "max"):
+                    elif stat in DESC_STATS:
                         if is_sub_ma:
                             # Matrix_MA: mean = avg number of columns selected per respondent
                             _mx_ma_cols = [c for c in sub_raw_cols if c in df.columns]
@@ -1440,12 +1614,7 @@ def compute_table(
                                 if len(_sels) == 0:
                                     _mx_stat_vals[i] = 0.0
                                     continue
-                                _m, _s, _se = _wdesc(_sels, sub_dfs[i])
-                                if stat == "mean":  _mx_stat_vals[i] = round(_m, 2)
-                                elif stat == "std": _mx_stat_vals[i] = round(_s, 2)
-                                elif stat == "se":  _mx_stat_vals[i] = round(_se, 2)
-                                elif stat == "min": _mx_stat_vals[i] = round(float(_sels.min()), 2)
-                                elif stat == "max": _mx_stat_vals[i] = round(float(_sels.max()), 2)
+                                _mx_stat_vals[i] = _desc_stat(stat, _sels, sub_dfs[i])
                             sub_rows.append(StubRow(
                                 label=STAT_LABELS[stat], row_type=stat,
                                 counts={i: 0 for i in _mx_stat_vals}, values=_mx_stat_vals,
@@ -1479,12 +1648,7 @@ def compute_table(
                                 if len(_num) == 0:
                                     _mx_stat_vals[i] = 0.0
                                     continue
-                                _m, _s, _se = _wdesc(_num, sub_dfs[i])
-                                if stat == "mean":  _mx_stat_vals[i] = round(_m, 2)
-                                elif stat == "std": _mx_stat_vals[i] = round(_s, 2)
-                                elif stat == "se":  _mx_stat_vals[i] = round(_se, 2)
-                                elif stat == "min": _mx_stat_vals[i] = round(float(_num.min()), 2)
-                                elif stat == "max": _mx_stat_vals[i] = round(float(_num.max()), 2)
+                                _mx_stat_vals[i] = _desc_stat(stat, _num, sub_dfs[i])
                             sub_rows.append(StubRow(
                                 label=STAT_LABELS[stat], row_type=stat,
                                 counts={i: 0 for i in _mx_stat_vals}, values=_mx_stat_vals,
@@ -1711,7 +1875,7 @@ def compute_table(
                             row_type="mean", counts={i: 0 for i in range(n)},
                             values=mn_stat_vals, code=code,
                         ))
-                elif stat in ("std", "se", "min", "max"):
+                elif stat in DESC_STATS:
                     for code in mn_codes:
                         col = mn_col_map.get(code)
                         mn_stat_vals: dict[int, float] = {}
@@ -1723,11 +1887,7 @@ def compute_table(
                             if len(numeric) == 0:
                                 mn_stat_vals[i] = 0.0
                                 continue
-                            _, _s, _se = _wdesc(numeric, sub_dfs[i])
-                            if stat == "std": mn_stat_vals[i] = round(_s, 2)
-                            elif stat == "se":  mn_stat_vals[i] = round(_se, 2)
-                            elif stat == "min": mn_stat_vals[i] = round(float(numeric.min()), 2)
-                            elif stat == "max": mn_stat_vals[i] = round(float(numeric.max()), 2)
+                            mn_stat_vals[i] = _desc_stat(stat, numeric, sub_dfs[i])
                         mn_rows.append(StubRow(
                             label=f"{STAT_LABELS[stat]} — {_clabel(choices_i18n, code)}",
                             row_type=stat, counts={i: 0 for i in range(n)},
@@ -1943,7 +2103,7 @@ def compute_table(
                     counts={i: 0 for i in nps_vals}, values=nps_vals,
                 ))
 
-            elif stat in ("mean", "std", "se", "min", "max"):
+            elif stat in DESC_STATS:
                 if atype == "MA":
                     # MA mean = average number of codes selected per respondent.
                     # Base = respondents who saw the question (any binary col non-NaN).
@@ -1962,12 +2122,7 @@ def compute_table(
                         if len(_sels) == 0:
                             stat_vals[i] = 0.0
                             continue
-                        _m, _s, _se = _wdesc(_sels, sub_dfs[i])
-                        if stat == "mean":  stat_vals[i] = round(_m, 2)
-                        elif stat == "std": stat_vals[i] = round(_s, 2)
-                        elif stat == "se":  stat_vals[i] = round(_se, 2)
-                        elif stat == "min": stat_vals[i] = round(float(_sels.min()), 2)
-                        elif stat == "max": stat_vals[i] = round(float(_sels.max()), 2)
+                        stat_vals[i] = _desc_stat(stat, _sels, sub_dfs[i])
                     rows.append(StubRow(
                         label=STAT_LABELS[stat], row_type=stat,
                         counts={i: 0 for i in stat_vals}, values=stat_vals,
@@ -2013,17 +2168,7 @@ def compute_table(
                         if len(numeric) == 0:
                             stat_vals[i] = 0.0
                             continue
-                        m, s, se = _wdesc(numeric, sub_dfs[i])
-                        if stat == "mean":
-                            stat_vals[i] = round(m, 2)
-                        elif stat == "std":
-                            stat_vals[i] = round(s, 2)
-                        elif stat == "se":
-                            stat_vals[i] = round(se, 2)
-                        elif stat == "min":
-                            stat_vals[i] = round(float(numeric.min()), 2)
-                        elif stat == "max":
-                            stat_vals[i] = round(float(numeric.max()), 2)
+                        stat_vals[i] = _desc_stat(stat, numeric, sub_dfs[i])
                     mean_sig: dict[int, str] = {}
                     if stat == "mean" and sig_config.get("enabled") and q_col in df.columns:
                         _all = pd.to_numeric(df[q_col], errors="coerce")

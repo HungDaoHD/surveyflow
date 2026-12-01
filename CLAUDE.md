@@ -955,7 +955,9 @@ Dùng trong table item có `matrix_orientation: "horizontal"`.
   — dùng làm header hàng bảng xlsx **và** footer/Q-label cuối slide appendix, cần giữ nguyên văn
   để tra soát với câu hỏi khảo sát gốc. Chỉ ghi `"label"` khi **user tự tay** cung cấp giá trị cụ
   thể (VD user nói "đặt label câu S3 là 'Gender'").
-- `stats` options: `"base"`, `"percent"`, `"mean"`, `"std"`, `"se"`, `"nps"` — **không còn `"t2b"`/`"b2b"`**;
+- `stats` options: `"base"`, `"percent"`, `"mean"`, `"std"`, `"se"`, `"min"`, `"max"`, `"median"`, `"q1"`,
+  `"q3"`, `"nps"` (`median`/`q1`/`q3` = trung vị/tứ phân vị, cùng quy tắc nội suy với Excel QUARTILE.INC;
+  dùng được ở mọi chỗ có `mean`) — **không còn `"t2b"`/`"b2b"`**;
   T2B/B2B giờ là group entry trong `choices` (`"type": "combine"`), tự render cùng `"percent"`, xem
   Step 3c mục 2
 - `"title"` (optional, mặc định `null`) — tiêu đề ngắn gọn hiển thị trên đầu slide appendix
@@ -998,6 +1000,44 @@ Dùng trong table item có `matrix_orientation: "horizontal"`.
 - Excluded automatically: `FT`, `instruction`, `user-name`, `user-phone`, `reward`, `record`
   (FT vẫn xử lý riêng qua Workflow C — quá nhiều giá trị unique để liệt kê thẳng như NUM)
 - **Stub order follows datatable.json** — pipeline outputs questions in the order they appear
+
+#### Dòng công thức — `"formula"` trong `choices`
+
+Thêm 1 entry `{ "label": "...", "formula": "..." }` vào `choices` để tạo dòng tính từ các dòng khác
+**trong cùng block** (VD net score T2B − B2B):
+```json
+"choices": [
+  { "label": "T2B", "codes": [4, 5], "type": "combine" },
+  { "label": "B2B", "codes": [1, 2], "type": "combine" },
+  { "label": "T2B - B2B", "formula": "[T2B] - [B2B]" }
+]
+```
+- `[x]` = dòng có label `x` (khớp đầu tiên), không có thì dòng có code `x` (VD `[5]`). Chỉ cho phép số,
+  `+ - * /` và ngoặc; chia cho 0 → 0. Tham chiếu sai → pipeline báo lỗi và dừng.
+- Tính trên % của từng cột (sheet Pct/Sig hiển thị dạng %), sheet Count áp cùng công thức lên count.
+  Không có sig. `chart_data.json`/appendix bỏ qua dòng này (row_type `"calc"`).
+- Có `formula` thì `choices` chạy theo chế độ group thống nhất (code riêng trước, group/formula sau).
+
+#### Filter riêng cho 1 câu — `"filter"` trên stub entry
+
+```json
+{ "question": "Q8", "stats": ["base", "percent"],
+  "filter": { "question": "Q2", "codes": [1] }, "filter_label": "Người dùng Brand A" }
+```
+- Cú pháp giống filter cấp table (`question`/`codes`/`op`, lồng `and`/`or`). Chỉ áp cho entry đó: base, %,
+  stats và sig đều tính trên người thoả filter; các câu khác không bị ảnh hưởng.
+- `filter_label` (optional) → nối `(Base: ...)` vào tiêu đề câu (xlsx lẫn `chart_data.json`).
+
+#### Ẩn dòng/cột toàn 0 — `hide_zero_rows` / `hide_zero_cols` (cấp table)
+
+- `"hide_zero_rows": true` → bỏ dòng code/group có count = 0 ở mọi cột (giữ base, stat, formula).
+- `"hide_zero_cols": true` → bỏ cột banner không có respondent nào (luôn giữ Total chung). Ký tự sig
+  không đánh lại, nên `sig_pairs` vẫn trỏ đúng cột.
+
+#### Sheet Content
+
+`datatable.xlsx` mặc định có sheet đầu `"Content"`: danh sách table + câu hỏi, mỗi câu có hyperlink tới
+đúng dòng trong từng sheet. Tắt bằng `"content_sheet": false` trên bất kỳ table item nào.
 
 #### row_group — nhóm matrix questions theo shared row headers
 

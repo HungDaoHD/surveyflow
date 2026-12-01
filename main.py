@@ -49,7 +49,30 @@ LANG            = "vi"            # ngôn ngữ nhãn: "vi" | "en"
 
 
 def load_ingestion_input(survey_dir: Path) -> dict:
-    """definition + export_df cho ingestion (từ mcp/ hoặc file .xlsx / .zip)."""
+    """Chuẩn bị ``definition`` + ``export_df`` cho ingestion (từ mcp/ hoặc file .xlsx / .zip).
+
+    Được ``main()`` gọi khi cần ingestion (chưa có data/rawdata.csv hoặc
+    ``FORCE_INGESTION = True``). Nếu biến cấu hình ``XLSX_INPUT`` có giá trị thì trước
+    tiên convert file .xlsx 2 sheet / .zip export QMe thành ``mcp/definition.json`` +
+    ``mcp/data_export.csv`` (in các cảnh báo của converter ra log), sau đó đọc 2 file
+    này từ ``{survey_dir}/mcp/``.
+
+    Parameters
+    ----------
+    survey_dir : Path
+        Thư mục survey, VD ``output/VN9xxx - Ten survey`` (chứa thư mục ``mcp/``).
+
+    Returns
+    -------
+    dict
+        ``{"definition": dict, "export_df": pandas.DataFrame}`` — truyền thẳng vào
+        ``PipelineConfig(**...)``.
+
+    Raises
+    ------
+    SystemExit
+        Khi thiếu ``mcp/definition.json`` hoặc ``mcp/data_export.csv`` (qua ``sys.exit``).
+    """
     import json
 
     from surveyflow.steps.ingestion.export_parser import parse_export_csv
@@ -71,6 +94,26 @@ def load_ingestion_input(survey_dir: Path) -> dict:
 
 
 def main() -> None:
+    """Chạy pipeline theo các biến CẤU HÌNH ở đầu file và in đường dẫn kết quả.
+
+    Gọi khi chạy ``python main.py``. Tự quyết định có cần ingestion không (chưa có
+    ``data/rawdata.csv`` hoặc ``FORCE_INGESTION``), chỉ bật bước bảng khi
+    ``RUN_TABLE`` và đã có ``datatable/datatable.json`` (không có → chỉ ingestion, log
+    warning), dựng ``PipelineConfig`` rồi ``Pipeline(config).run()``; cuối cùng in các
+    key output có trong kết quả (``rawdata_path``, ``metadata_path``,
+    ``quality_report_path``, ``datatable_path``, ``chart_data_path``, ``slides_path``,
+    ``analysis_path``, ``export_paths``).
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    SystemExit
+        Khi ``RUN_ANALYSIS = True`` nhưng chưa có ``analysis/analysis.json``, hoặc khi
+        ``load_ingestion_input`` thiếu file input.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
 
     survey_dir = SURVEY_DIR

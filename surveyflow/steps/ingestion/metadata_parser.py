@@ -1,4 +1,16 @@
-"""Parse Qme survey definition into metadata.json structure."""
+"""Parse survey definition của QMe thành cấu trúc metadata.json.
+
+Input: response của ``get_survey_definition`` (``{"survey": {...}, "questions": [...]}``,
+đọc từ ``mcp/definition.json`` hoặc sinh bởi ``flat_xlsx_import``). Output: dict metadata
+keyed theo ``str(question_id)``, gồm ``answer_type`` đã chuẩn hoá (SA/MA/FT/NUM/
+Matrix_SA/...), ``choices_i18n``, ``sub_questions`` cho câu matrix, choices tổng hợp cho
+các type đặc biệt (gender/area/personal-income), ``other_choice_codes`` và các rule
+``show_condition``/``contradiction_settings`` đã dịch từ answer_id sang code lựa chọn.
+
+Hàm chính ``parse_metadata`` được ``IngestionStep`` gọi ở cả 2 đường (export và
+row-pages). Module cũng export các hằng số dùng chung (``AREA_BASE_CHOICES``,
+``CODEABLE_TYPES``, ``EXCLUDED_ANSWER_TYPES``...).
+"""
 
 from __future__ import annotations
 
@@ -50,19 +62,28 @@ EXCLUDED_ANSWER_TYPES = {"audio", "record", "reward", "instruction", "user-name"
 def _build_lookup_maps(
     questions: list[dict],
 ) -> tuple[dict[str, str], dict[int, tuple[str, int]], dict[int, tuple[str, str]], set[str]]:
-    """Build lookup maps from the raw definition questions list.
+    """Dựng các map tra cứu từ danh sách câu hỏi thô của definition.
+
+    Được ``parse_metadata`` gọi 1 lần trước vòng lặp, kết quả dùng để dịch
+    show_condition / contradiction qua ``_translate_condition_node``. Các giá trị
+    ``answer_id``/code không ép được sang int bị bỏ qua.
+
+    Parameters
+    ----------
+    questions : list[dict]
+        ``definition["questions"]``.
 
     Returns
     -------
     id_to_label : {str(question_id): question_label}
     answer_id_to_code : {answer_id: (question_label, int_choice_code)}
-        Flat choices (SA/MA/ranking) + matrix column choices.
+        Lựa chọn phẳng (SA/MA/ranking) + lựa chọn cột của matrix.
     row_answer_id_to_info : {row_answer_id: (question_label, row_code_str)}
-        Matrix row choices — used to decode compound IDs like "799010-5582321".
+        Lựa chọn row của matrix — dùng để giải mã ID ghép kiểu "799010-5582321".
     q_ids_with_answer_ids : set[str]
-        Question IDs whose choices carry ``answer_id`` fields.
-        Questions NOT in this set (e.g. area/special types) use direct choice
-        codes in condition rules — no answer_id translation needed.
+        Các question ID có choices mang field ``answer_id``.
+        Câu KHÔNG nằm trong set này (VD area/type đặc biệt) dùng thẳng code lựa chọn
+        trong rule điều kiện — không cần dịch answer_id.
     """
     id_to_label: dict[str, str] = {}
     answer_id_to_code: dict[int, tuple[str, int]] = {}
@@ -116,28 +137,61 @@ def _translate_condition_node(
     q_ids_with_answer_ids: "set[str] | None" = None,
     owner_label: str = "?",
 ) -> "dict | list | None":
-    """Recursively translate a show_condition / contradiction rule node.
+    """Dịch đệ quy 1 node rule show_condition / contradiction sang dạng label + code.
 
-    ``owner_label`` is the label of the question that OWNS this
-    show_condition/contradiction rule (not the question referenced inside
-    the rule) — threaded through purely so error messages can point at the
-    question whose rule is broken.
+    Được ``parse_metadata`` gọi cho ``show_condition`` và
+    ``contradiction_settings.rules`` của từng câu. Node list → dịch từng phần tử; node
+    nhóm (có ``condition``) → giữ ``condition`` (+ ``ignore_no_data`` nếu có) và dịch
+    ``rules``; node lá → ``{"question", "operator", "ignore_no_data", "codes" | "value" |
+    "compare_question"}``. Operator ``number_answer_*`` được chuẩn hoá thành ``count_*``
+    (``_normalize_operator``); với operator đếm số / ``is_null`` / ``is_not_null`` hoặc
+    ``input`` khác ``"select"`` thì ``value`` được giữ nguyên, không dịch.
 
-    Supported id formats
-    --------------------
+    Định dạng id được hỗ trợ
+    ------------------------
     ``"799409"``
-        Plain question_id — SA / MA / ranking / NUM.
-        If the question has answer_ids in its choices: translate value → codes.
-        If not (e.g. area/special types): treat value as direct choice code.
+        question_id thường — SA / MA / ranking / NUM.
+        Nếu câu có answer_id trong choices: dịch value → codes.
+        Nếu không (VD area/type đặc biệt): coi value là code lựa chọn trực tiếp.
+        Value dạng ``"Q.{question_id}"`` (so sánh câu với câu, VD
+        ``{"id": "818304", "operator": "greater", "value": "Q.818303"}``) → ghi
+        ``compare_question`` = label câu được tham chiếu.
 
     ``"799010-5582321"``
-        Compound id ``"{question_id}-{row_answer_id}"`` — matrix sub-question.
+        id ghép ``"{question_id}-{row_answer_id}"`` — sub-question của matrix
+        (→ ``"{label}_r{row_code}"``). Fallback: một số survey QMe mã hoá điều kiện lựa
+        chọn con của MA dạng ``"{q_id}-{answer_id}"`` với phần sau là answer_id lựa chọn
+        phẳng → dịch qua ``answer_id_to_code``. Không giải được cả 2 → log warning và trả
+        về None (rule bị bỏ qua; eval_condition_vec coi None là True = không ràng buộc).
+
+    Parameters
+    ----------
+    node : dict | list | None
+        Node rule thô từ definition.
+    id_to_label : dict[str, str]
+        ``{str(question_id): label}`` từ ``_build_lookup_maps``.
+    answer_id_to_code : dict[int, tuple[str, int]]
+        ``{answer_id: (label, code)}`` từ ``_build_lookup_maps``.
+    row_answer_id_to_info : dict[int, tuple[str, str]]
+        ``{row_answer_id: (label, row_code)}`` từ ``_build_lookup_maps``.
+    q_ids_with_answer_ids : set[str] | None, default None
+        Các question ID có answer_id; None → coi mọi câu đều cần dịch answer_id.
+    owner_label : str, default "?"
+        Label của câu SỞ HỮU rule show_condition/contradiction này (không phải câu được
+        tham chiếu bên trong rule) — truyền xuyên suốt chỉ để thông báo lỗi chỉ đúng câu
+        có rule bị hỏng.
+
+    Returns
+    -------
+    dict | list | None
+        Node đã dịch (cùng cấu trúc lồng nhau), hoặc None.
 
     Raises
     ------
     ValueError
-        When a question_id or row_answer_id cannot be resolved,
-        or when answer_id lookup fails for a question that has answer_ids.
+        Khi không giải được question_id (kể cả question_id được tham chiếu qua
+        ``"Q.{id}"``), hoặc khi tra answer_id thất bại cho câu có answer_id (kể cả
+        answer_id cột của matrix).
     """
     if node is None:
         return None
@@ -327,16 +381,44 @@ _QUESTION_REF_RE = re.compile(r"Q\.(\d+)")
 
 
 def _is_numeric_op(op: str) -> bool:
+    """Trả True nếu operator *op* (str) là loại đếm số câu trả lời (tiền tố ``number_answer_``)."""
     return op.startswith(_NUMBER_ANSWER_PREFIX)
 
 
 def _normalize_operator(op: str) -> str:
-    """Normalize QMe-specific operators to a standard internal name."""
+    """Chuẩn hoá operator riêng của QMe sang tên nội bộ chuẩn.
+
+    ``number_answer_*`` → ``count_*`` (xem ``_NUMBER_ANSWER_MAP``); operator khác giữ
+    nguyên.
+
+    Parameters
+    ----------
+    op : str
+        Operator gốc trong rule.
+
+    Returns
+    -------
+    str
+    """
     return _NUMBER_ANSWER_MAP.get(op, op)
 
 
 def _detect_other_codes(choices_i18n: dict) -> list[str]:
-    """Return choice codes that are "other-specify" inputs (is_other: true)."""
+    """Trả về các code lựa chọn là ô "khác - ghi rõ" (có ``is_other: true``).
+
+    Được ``parse_metadata`` dùng để điền ``other_choice_codes`` (câu thường và cột
+    matrix).
+
+    Parameters
+    ----------
+    choices_i18n : dict
+        ``{code: {"vi": ..., "en": ..., "is_other": bool, ...}}``.
+
+    Returns
+    -------
+    list[str]
+        Các code dạng chuỗi.
+    """
     return [
         str(code)
         for code, i18n in choices_i18n.items()
@@ -435,6 +517,26 @@ AREA_BASE_CHOICES: dict[str, dict] = {
 PERSONAL_INCOME_CHOICES: dict[str, dict] = {}   # placeholder — populated at runtime
 
 def _resolve_answer_type(q_type: int, input_type: int, type_name: str = "") -> str:
+    """Suy ra ``answer_type`` chuẩn của 1 câu từ các mã type của QMe.
+
+    Thứ tự ưu tiên: ``type_name`` đặc biệt (``_TYPE_NAME_LABEL``: gender/married-status/
+    area/personal-income → SA, photo → photo) → ``q_type == 1`` kèm ``input_type`` đặc
+    biệt (``_INPUT_TYPE_LABEL``: 3 → NUM, 68 → reward, 100 → multiplenumber) →
+    ``_TYPE_LABEL[q_type]``. Không khớp → ``"unknown_{q_type}"``.
+
+    Parameters
+    ----------
+    q_type : int
+        Field ``type`` của câu trong definition.
+    input_type : int
+        Field ``input_type`` (mặc định 0 khi thiếu).
+    type_name : str, default ""
+        Field ``type_name`` (VD ``"gender"``, ``"area"``).
+
+    Returns
+    -------
+    str
+    """
     if type_name in _TYPE_NAME_LABEL:
         return _TYPE_NAME_LABEL[type_name]
     if q_type == 1 and input_type in _INPUT_TYPE_LABEL:
@@ -443,23 +545,29 @@ def _resolve_answer_type(q_type: int, input_type: int, type_name: str = "") -> s
 
 
 def parse_metadata(definition: dict) -> dict:
-    """Convert get_survey_definition response → metadata dict.
+    """Chuyển response get_survey_definition → dict metadata.
 
-    Structure:
+    Được ``IngestionStep`` gọi ở cả export mode và row-pages mode (kết quả được lưu thành
+    metadata.json). Câu có answer_type thuộc ``EXCLUDED_ANSWER_TYPES`` (audio, record,
+    reward, instruction, user-name, user-phone, photo) bị loại.
+
+    Cấu trúc:
     {
-      "survey_id": ...,
+      "survey_id": ..., "title": ..., "english_title": ..., "status": ...,
+      "start_date": ..., "end_date": ...,
       "questions": {
         "795699": {                          ← key = str(question_id)
-          "col":          "q6",             ← rawdata column name
+          "col":          "q6",             ← tên cột rawdata (mô tả gốc; code hiện tại
+                                                KHÔNG ghi field này vào entry)
           "position":     6,
           "question_id":  795699,
-          "label":        "S1_1",           ← short question label from MCP
+          "label":        "S1_1",           ← label ngắn của câu, lấy từ MCP
           "question_i18n": {"vi": "...", "en": "...", "ja": "..."},
-          "title_i18n":   null,              ← AI-summarized title; null until Claude fills it
-                                                in post-ingestion (see CLAUDE.md Step 3a) — this
-                                                function never generates real text for it, only
-                                                the null placeholder (deterministic code has no
-                                                summarization capability of its own).
+          "title_i18n":   null,              ← tiêu đề tóm tắt bởi AI; null cho tới khi Claude
+                                                điền ở bước sau ingestion (xem CLAUDE.md Step 3a)
+                                                — hàm này không bao giờ sinh text thật cho field
+                                                này, chỉ ghi placeholder null (code tất định không
+                                                có khả năng tóm tắt).
           "answer_type":  "SA",
           "mandatory":    true,
           "status":       1,
@@ -468,6 +576,41 @@ def parse_metadata(definition: dict) -> dict:
         ...
       }
     }
+
+    Field bổ sung tuỳ câu:
+    - ``synthetic_choices`` / ``synthetic_type`` (``"gender"``, ``"area"`` — kể cả
+      ``type == 1109`` — , ``"personal-income"``): ``choices_i18n`` được thay bằng
+      choices tổng hợp (``GENDER_CHOICES``, ``AREA_BASE_CHOICES``, hoặc rỗng cho
+      personal-income — điền lúc encode).
+    - ``other_choice_codes``: code có ``is_other: true`` (SA/MA/ranking; matrix lấy từ
+      ``columns``).
+    - ``children`` + ``sub_questions`` (câu Matrix_SA/Matrix_MA/Matrix_NUM có rows): mỗi
+      row 1 entry key ``q{pos}_r{row}`` với ``parent``, ``row_index``, ``answer_type`` con,
+      ``label`` = ``{label}_r{row}``, ``row_label``, ``title_i18n: None``,
+      ``choices_i18n`` = ``columns``. Rows/columns lấy từ ``choices`` (format cũ) hoặc
+      ``choices_i18n`` (format mới).
+    - ``show_condition`` / ``contradiction_settings``: rule đã dịch qua
+      ``_translate_condition_node``.
+
+    Parameters
+    ----------
+    definition : dict
+        Response get_survey_definition (bắt buộc có ``survey`` với ``survey_id``; mỗi
+        câu bắt buộc có ``type``, ``position``, ``question_id``).
+
+    Returns
+    -------
+    dict
+        Metadata như trên.
+
+    Raises
+    ------
+    KeyError
+        Khi thiếu ``survey``/``survey_id`` hoặc câu thiếu ``type``/``position``/
+        ``question_id``.
+    ValueError
+        Khi rule show_condition/contradiction tham chiếu question_id/answer_id không tồn
+        tại (từ ``_translate_condition_node``).
     """
     from surveyflow.steps.ingestion.data_parser import EXCLUDED_ANSWER_TYPES as _EX
 
@@ -500,6 +643,7 @@ def parse_metadata(definition: dict) -> dict:
 
         if atype in _MATRIX_SUB_TYPE and _raw_rows:
             def _row_label(v: object) -> str:
+                """Lấy text nhãn row từ *v*: dict → ``vi`` rồi ``en``, khác → ``str(v)``."""
                 if isinstance(v, dict):
                     return v.get("vi") or v.get("en") or str(v)
                 return str(v)

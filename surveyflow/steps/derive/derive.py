@@ -1,23 +1,77 @@
-"""Derived variables — ``data/derived.json``.
+"""Biến phái sinh (derived variables) — file ``data/derived.json``.
 
-New variables are built from rawdata at run time, every time the pipeline
-runs the table step: rawdata.csv / metadata.json on disk are never modified,
-so re-ingesting data from QMe never loses or desynchronises them. The result
-is an in-memory DataFrame + metadata where each derived variable looks like a
-real question (label, answer_type, choices_i18n, rawdata_columns, position),
-so every table feature (banner, stub, filter, weight, sig) works on it.
+Vai trò
+-------
+Tạo biến mới từ rawdata **lúc chạy**, mỗi lần pipeline chạy bước table:
+``rawdata.csv`` / ``metadata.json`` trên đĩa **không bao giờ bị sửa**, nên khi
+ingest lại data từ QMe thì biến phái sinh không bị mất hay lệch. Kết quả là 1
+DataFrame + metadata trong bộ nhớ, trong đó mỗi biến phái sinh trông giống hệt 1
+câu hỏi thật (``label``, ``answer_type``, ``choices_i18n``, ``rawdata_columns``,
+``position``), nên mọi tính năng của bảng (banner, stub, filter, weight, sig)
+đều dùng được trên nó.
 
-``derived.json`` is a list of definitions applied in order — a later one may
-use an earlier one. Operations (``"op"``):
+Ai gọi: ``Pipeline._apply_derived`` (pipeline.py) gọi ``load_ft_coded`` (thêm
+câu FT đã code) rồi ``load_derived_config`` + ``apply_derived``, trước các bước
+analysis / export / table — cả 3 bước đều dùng chung data đã phái sinh.
 
-recode        SA or MA from conditions (filter syntax of datatable.json, plus
-              ``"range"`` / ``"not"``)
-compute       NUM from an arithmetic expression over columns/questions
-count_ma      NUM = number of codes chosen in an MA question
-combine       MA = union of several SA/MA questions
-ranking_score multiplenumber = score per item of a ranking question
+Cấu trúc ``derived.json``
+-------------------------
+Là 1 **list** định nghĩa (hoặc dict ``{"variables": [...]}``), áp dụng **theo
+thứ tự** — định nghĩa sau được dùng biến của định nghĩa trước. Field chung của
+mỗi định nghĩa:
 
-See CLAUDE.md ("Biến phái sinh — derived.json") for the full schema.
+- ``name`` (bắt buộc): tên biến, bắt đầu bằng chữ cái, chỉ gồm chữ/số/``_``;
+  không được trùng câu/cột đã có.
+- ``op`` (bắt buộc): 1 trong các phép dưới đây.
+- ``title`` (tuỳ chọn): chuỗi hoặc ``{"vi": .., "en": ..}`` — làm
+  ``question_i18n`` + ``title_i18n``; bỏ trống thì dùng ``name``.
+- ``base`` (tuỳ chọn): filter giới hạn respondent được tính (ngoài base = trống).
+- ``scale_class`` (tuỳ chọn): ghi thẳng vào metadata (VD ``"Ordinal"``).
+
+Các phép (``"op"``):
+
+recode         SA hoặc MA từ điều kiện. ``answer_type``: ``"SA"`` (mặc định)
+               hoặc ``"MA"``; ``choices``: [{code, label, filter}], filter
+               theo cú pháp filter của datatable.json (``and``/``or``/
+               ``question``+``codes``+``op``) cộng thêm ``"range": [lo, hi]``
+               (số, gồm 2 đầu, ``null`` = mở) và ``"not"``. SA: choice khớp
+               đầu tiên thắng; ``else`` = {code, label} cho người trong base
+               không khớp choice nào. MA: mỗi choice 1 cột ``<name>_<code>``.
+compute        NUM từ biểu thức số học trên cột/câu: ``expr`` (tham chiếu
+               trong ``[...]``, + - * /, ngoặc, ``sum/mean/min/max(...)``;
+               chia cho 0 → trống), ``fillna`` (giá trị thay cho trống trước
+               khi tính), ``round`` (số chữ số thập phân).
+count_ma       NUM = số code đã chọn trong 1 câu MA: ``question``, ``codes``
+               (tuỳ chọn, mặc định mọi code).
+combine        MA = hợp (union) của nhiều câu SA/MA: ``sources`` (list câu),
+               ``choices`` (tuỳ chọn, chọn/đổi nhãn code).
+ranking_score  multiplenumber = điểm theo từng item của 1 câu ranking:
+               ``question``, ``scores`` ``{vị trí: điểm}`` (mặc định hạng 1 =
+               N điểm, ..., hạng N = 1 điểm).
+rim_weight     NUM = trọng số rim (raking): ``targets`` [{question, targets
+               {code: tỷ lệ}}], ``cap`` [lo, hi], ``max_iter`` (100),
+               ``tolerance`` (1e-4).
+kmeans         SA "Cluster 1..k" từ k-means: ``x`` (list cột/câu số), ``k``
+               (số hoặc ``"auto"``), ``max_k`` (8), ``scale`` (``"zscore"``),
+               ``seed`` (42), ``fillna``.
+stack          Không thêm biến vào data chính — tạo 1 **dataset riêng** 1 dòng
+               mỗi respondent × item (product test, nhiều brand): ``id``
+               {name, title}, ``items`` [{code, label, filter}], ``variables``
+               [{name, title, sources: 1 câu mỗi item}], ``keep`` (câu giữ
+               nguyên). Table item chọn dataset bằng ``"dataset": "<name>"``.
+
+Ví dụ::
+
+    [
+      {"name": "AGE_GRP", "op": "recode", "title": "Nhóm tuổi",
+       "choices": [
+         {"code": 1, "label": "18-24", "filter": {"question": "S2", "range": [18, 24]}},
+         {"code": 2, "label": "25+",   "filter": {"question": "S2", "range": [25, null]}}]},
+      {"name": "TOTAL_SPEND", "op": "compute", "expr": "[Q5_1] + [Q5_2]", "fillna": 0},
+      {"name": "N_BRANDS", "op": "count_ma", "question": "Q3"}
+    ]
+
+Xem CLAUDE.md (mục "Biến phái sinh — derived.json") để có schema đầy đủ.
 """
 from __future__ import annotations
 
@@ -43,12 +97,39 @@ _REF_RE = re.compile(r"\[([^\[\]]+)\]")
 
 
 class DerivedConfigError(ValueError):
-    """Invalid derived.json definition."""
+    """Lỗi định nghĩa trong derived.json không hợp lệ.
+
+    Được raise bởi mọi hàm trong module khi 1 định nghĩa sai (thiếu field, tên
+    trùng, câu không tồn tại, sai loại câu...). Thông báo lỗi luôn bắt đầu bằng
+    vị trí, VD ``"derived.json #3 (AGE_GRP): ..."``. Là subclass của
+    ``ValueError``.
+    """
 
 
 # ── loading ───────────────────────────────────────────────────────────────────
 
 def load_derived_config(source: "str | Path | list | None") -> list[dict]:
+    """Đọc cấu hình derived.json thành list định nghĩa biến.
+
+    Gọi bởi ``Pipeline._apply_derived`` trước ``apply_derived``.
+
+    Parameters
+    ----------
+    source : str | Path | list | None
+        Đường dẫn tới file derived.json, hoặc list định nghĩa đã có sẵn (trả
+        về nguyên), hoặc ``None`` (không có biến phái sinh → ``[]``). File có
+        thể là list, hoặc dict dạng ``{"variables": [...]}``.
+
+    Returns
+    -------
+    list[dict]
+        Danh sách định nghĩa biến, giữ nguyên thứ tự.
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi nội dung file không phải list (sau khi lấy ``"variables"``).
+    """
     if source is None:
         return []
     if isinstance(source, list):
@@ -66,6 +147,19 @@ def load_derived_config(source: "str | Path | list | None") -> list[dict]:
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 def _i18n(v: Any) -> dict:
+    """Chuẩn hoá 1 nhãn thành dict i18n ``{"vi": .., "en": ..}``.
+
+    Parameters
+    ----------
+    v : Any
+        ``None`` → ``{}``; dict → giữ key, ép giá trị sang str; giá trị khác
+        (chuỗi, số) → dùng cùng chuỗi cho cả ``vi`` lẫn ``en``.
+
+    Returns
+    -------
+    dict
+        Nhãn dạng i18n.
+    """
     if v is None:
         return {}
     if isinstance(v, dict):
@@ -74,32 +168,115 @@ def _i18n(v: Any) -> dict:
 
 
 def _lookup(metadata: dict) -> "tuple[dict, dict]":
+    """Dựng bảng tra cứu câu hỏi theo label (dùng lại ``_build_lookup_maps`` của table step).
+
+    Parameters
+    ----------
+    metadata : dict
+        Metadata đầy đủ (có key ``"questions"``).
+
+    Returns
+    -------
+    tuple[dict, dict]
+        ``(col_map, q_meta)`` — đúng định dạng mà ``eval_filter`` cần.
+    """
     from surveyflow.steps.table.table_step import _build_lookup_maps
     return _build_lookup_maps(metadata)
 
 
 class _Ctx:
-    """df + metadata being built, with label lookups kept up to date."""
+    """Ngữ cảnh đang dựng: df + metadata, kèm bảng tra label luôn được cập nhật.
+
+    ``apply_derived`` tạo 1 ``_Ctx`` rồi truyền cho mọi hàm ``_op_*`` /
+    ``_build_stack``; sau mỗi biến mới thì gọi ``refresh()`` để biến đó tra
+    cứu được ở định nghĩa sau.
+    """
 
     def __init__(self, df: pd.DataFrame, metadata: dict):
+        """Khởi tạo ngữ cảnh và dựng bảng tra cứu.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Rawdata (bản copy, sẽ được nối thêm cột phái sinh).
+        metadata : dict
+            Metadata (bản deep copy, sẽ được thêm câu phái sinh).
+        """
         self.df = df
         self.metadata = metadata
         self.refresh()
 
     def refresh(self) -> None:
+        """Dựng lại ``col_map`` / ``q_meta`` từ ``self.metadata`` (gọi sau khi thêm câu mới)."""
         self.col_map, self.q_meta = _lookup(self.metadata)
 
     def meta(self, q: str, where: str) -> dict:
+        """Lấy metadata của 1 câu theo label.
+
+        Parameters
+        ----------
+        q : str
+            Label câu hỏi (VD ``"Q5"``).
+        where : str
+            Nhãn vị trí dùng trong thông báo lỗi, VD "derived.json #3 (AGE_GRP)".
+
+        Returns
+        -------
+        dict
+            Entry metadata của câu đó.
+
+        Raises
+        ------
+        DerivedConfigError
+            Khi không có câu nào mang label ``q``.
+        """
         m = self.q_meta.get(q)
         if not m:
             raise DerivedConfigError(f"{where}: question '{q}' not found in metadata")
         return m
 
     def mask(self, flt: "dict | None") -> pd.Series:
+        """Tính mask respondent (bool) cho 1 filter.
+
+        Parameters
+        ----------
+        flt : dict | None
+            Filter theo cú pháp ``eval_filter`` (``and``/``or``/``not``/
+            ``question``+``codes``/``range``). ``None``/``{}`` → toàn True.
+
+        Returns
+        -------
+        pd.Series
+            Series bool cùng index với ``self.df``; giá trị NA được coi là False.
+        """
         return eval_filter(self.df, flt, self.q_meta, self.col_map).fillna(False).astype(bool)
 
     def numeric(self, ref: str, where: str) -> pd.Series:
-        """A numeric column by df column name or single-column question label."""
+        """Lấy 1 cột số theo tên cột df hoặc label câu hỏi chỉ có 1 cột.
+
+        Tên cột trong df được ưu tiên trước label câu hỏi. Giá trị không phải
+        số → NaN.
+
+        Parameters
+        ----------
+        ref : str
+            Tên cột trong rawdata (VD ``"Q5_1"``) hoặc label câu 1 cột (SA,
+            NUM...).
+        where : str
+            Nhãn vị trí dùng trong thông báo lỗi.
+
+        Returns
+        -------
+        pd.Series
+            Cột dạng float.
+
+        Raises
+        ------
+        DerivedConfigError
+            Khi ``ref`` là câu MA/Matrix_SA/Matrix_MA/multiplenumber/ranking
+            hoặc có ≠ 1 cột (phải tham chiếu 1 cột cụ thể hoặc dùng
+            count_ma), hoặc khi không tìm thấy cột/câu nào tên ``ref``.
+        """
         if ref in self.df.columns:
             return pd.to_numeric(self.df[ref], errors="coerce")
         m = self.q_meta.get(ref)
@@ -115,7 +292,31 @@ class _Ctx:
         raise DerivedConfigError(f"{where}: no column or question named '{ref}'")
 
     def answered_codes(self, q: str, where: str) -> "tuple[pd.Series, dict[str, pd.Series]]":
-        """(answered mask, {code: chosen mask}) for an SA or MA question."""
+        """Trả về (mask đã trả lời, {code: mask đã chọn}) cho 1 câu SA hoặc MA.
+
+        Dùng bởi ``count_ma`` và ``combine``. MA: "đã trả lời" = có ít nhất 1
+        cột nhị phân không trống, "đã chọn" = cột code đó == 1. SA: "đã trả
+        lời" = cột không trống, "đã chọn" = giá trị == code (code lấy từ
+        ``choices_i18n``).
+
+        Parameters
+        ----------
+        q : str
+            Label câu SA hoặc MA.
+        where : str
+            Nhãn vị trí dùng trong thông báo lỗi.
+
+        Returns
+        -------
+        tuple[pd.Series, dict[str, pd.Series]]
+            ``(answered, {code (str): chosen})``, đều là Series bool.
+
+        Raises
+        ------
+        DerivedConfigError
+            Khi câu không tồn tại, câu MA không có cột nhị phân nào trong
+            rawdata, hoặc câu không phải SA/MA.
+        """
         m = self.meta(q, where)
         atype = m.get("answer_type")
         codes = sorted((m.get("choices_i18n") or {}).keys(), key=lambda c: float(c))
@@ -141,9 +342,41 @@ _FUNCS = {"sum", "mean", "min", "max"}
 
 
 def _eval_expr(expr: str, ctx: _Ctx, where: str, fillna: "float | None") -> pd.Series:
+    """Tính an toàn (vector hoá) 1 biểu thức số học của phép ``compute``.
+
+    Mỗi tham chiếu ``[...]`` được thay bằng 1 biến tạm ``__rN`` trỏ tới cột số
+    (qua ``_Ctx.numeric``), rồi biểu thức được parse bằng ``ast`` và chỉ cho
+    phép: số, tham chiếu, ``+ - * /``, dấu +/- đơn, ngoặc, và hàm
+    ``sum/mean/min/max(...)`` theo từng dòng (``sum`` của toàn trống = trống).
+    Chia cho 0 → NaN. Không dùng ``eval`` nên không chạy được code tuỳ ý.
+
+    Parameters
+    ----------
+    expr : str
+        Biểu thức, VD ``"([Q5_1] + [Q5_2]) / 2"`` hoặc ``"sum([A],[B],[C])"``.
+    ctx : _Ctx
+        Data + metadata đang được xây dựng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+    fillna : float | None
+        Giá trị thay cho ô trống của mỗi tham chiếu trước khi tính; ``None`` =
+        giữ trống (kết quả trống nếu thiếu toán hạng).
+
+    Returns
+    -------
+    pd.Series
+        Kết quả float cho mỗi respondent.
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi biểu thức sai cú pháp, dùng thành phần không được phép, hoặc
+        tham chiếu không hợp lệ.
+    """
     refs: dict[str, pd.Series] = {}
 
     def _sub(m: re.Match) -> str:
+        """Thay 1 tham chiếu ``[ref]`` (match ``m``) bằng tên biến tạm và lưu cột số tương ứng."""
         name = f"__r{len(refs)}"
         s = ctx.numeric(m.group(1).strip(), where)
         refs[name] = s.fillna(fillna) if fillna is not None else s
@@ -157,6 +390,7 @@ def _eval_expr(expr: str, ctx: _Ctx, where: str, fillna: "float | None") -> pd.S
     idx = ctx.df.index
 
     def ev(node):
+        """Đánh giá đệ quy 1 nút AST ``node`` thành Series; nút không được phép → DerivedConfigError."""
         if isinstance(node, ast.Expression):
             return ev(node.body)
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
@@ -193,6 +427,25 @@ def _eval_expr(expr: str, ctx: _Ctx, where: str, fillna: "float | None") -> pd.S
 # ── operations: each returns (columns: {col: Series}, meta: dict) ─────────────
 
 def _choices_list(d: dict, where: str) -> list[dict]:
+    """Lấy và kiểm tra field ``choices`` của 1 định nghĩa.
+
+    Parameters
+    ----------
+    d : dict
+        Một định nghĩa biến trong derived.json.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    list[dict]
+        List choice (mỗi phần tử có ``code``).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi ``choices`` không phải list không rỗng, hoặc 1 choice thiếu ``code``.
+    """
     ch = d.get("choices")
     if not isinstance(ch, list) or not ch:
         raise DerivedConfigError(f"{where}: 'choices' must be a non-empty list")
@@ -203,6 +456,36 @@ def _choices_list(d: dict, where: str) -> list[dict]:
 
 
 def _op_recode(d: dict, ctx: _Ctx, where: str):
+    """Phép ``recode``: tạo câu SA hoặc MA từ điều kiện filter.
+
+    SA: 1 cột ``<name>``; với mỗi respondent trong ``base``, choice **đầu
+    tiên** có filter khớp thắng; nếu có ``else`` ({code, label}) thì người
+    trong base không khớp choice nào nhận code đó; còn lại để trống. MA: mỗi
+    choice 1 cột ``<name>_<code>`` = 1/0 cho người trong base (ngoài base =
+    trống), không loại trừ lẫn nhau.
+
+    Parameters
+    ----------
+    d : dict
+        Định nghĩa: ``name``, ``answer_type`` (``"SA"`` mặc định | ``"MA"``),
+        ``choices`` [{code, label, filter}], ``else`` (tuỳ chọn, chỉ SA),
+        ``base`` (filter, tuỳ chọn).
+    ctx : _Ctx
+        Data + metadata đang được xây dựng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi, VD "derived.json #3 (AGE_GRP)".
+
+    Returns
+    -------
+    tuple[dict, dict]
+        ({tên cột: Series}, metadata của câu mới: answer_type, choices_i18n,
+        rawdata_columns).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi ``answer_type`` không phải SA/MA hoặc ``choices`` không hợp lệ.
+    """
     name = d["name"]
     atype = d.get("answer_type", "SA")
     if atype not in ("SA", "MA"):
@@ -232,6 +515,31 @@ def _op_recode(d: dict, ctx: _Ctx, where: str):
 
 
 def _op_compute(d: dict, ctx: _Ctx, where: str):
+    """Phép ``compute``: tạo câu NUM từ 1 biểu thức số học.
+
+    Kết quả ±inf → trống; làm tròn nếu có ``round``; người ngoài ``base`` →
+    trống. Xem ``_eval_expr`` cho cú pháp biểu thức.
+
+    Parameters
+    ----------
+    d : dict
+        Định nghĩa: ``name``, ``expr`` (bắt buộc), ``fillna`` (số, tuỳ chọn),
+        ``round`` (số nguyên, tuỳ chọn), ``base`` (filter, tuỳ chọn).
+    ctx : _Ctx
+        Data + metadata đang được xây dựng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[dict, dict]
+        ({name: Series}, metadata câu NUM mới).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi thiếu ``expr`` hoặc biểu thức không hợp lệ.
+    """
     if "expr" not in d:
         raise DerivedConfigError(f"{where}: compute needs 'expr'")
     out = _eval_expr(str(d["expr"]), ctx, where, d.get("fillna"))
@@ -244,6 +552,31 @@ def _op_compute(d: dict, ctx: _Ctx, where: str):
 
 
 def _op_count_ma(d: dict, ctx: _Ctx, where: str):
+    """Phép ``count_ma``: câu NUM = số code đã chọn trong 1 câu MA.
+
+    Chỉ tính cho người đã trả lời câu MA và nằm trong ``base``; còn lại trống.
+
+    Parameters
+    ----------
+    d : dict
+        Định nghĩa: ``name``, ``question`` (label câu MA), ``codes`` (list
+        code cần đếm, tuỳ chọn — mặc định mọi code), ``base`` (tuỳ chọn).
+    ctx : _Ctx
+        Data + metadata đang được xây dựng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[dict, dict]
+        ({name: Series}, metadata câu NUM mới).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi câu không tồn tại / không phải MA, hoặc ``codes`` có code không
+        thuộc câu đó.
+    """
     q = d.get("question") or ""
     answered, chosen = ctx.answered_codes(q, where)
     if ctx.meta(q, where).get("answer_type") != "MA":
@@ -259,6 +592,34 @@ def _op_count_ma(d: dict, ctx: _Ctx, where: str):
 
 
 def _op_combine(d: dict, ctx: _Ctx, where: str):
+    """Phép ``combine``: câu MA = hợp (union) của nhiều câu SA/MA.
+
+    Code ``c`` được chọn nếu respondent chọn ``c`` ở **bất kỳ** câu nguồn nào.
+    Base = đã trả lời ít nhất 1 câu nguồn và nằm trong ``base``. Nhãn code lấy
+    từ câu nguồn đầu tiên có code đó (hoặc ``label`` trong ``choices``).
+
+    Parameters
+    ----------
+    d : dict
+        Định nghĩa: ``name``, ``sources`` (list label câu SA/MA), ``choices``
+        (tuỳ chọn, [{code, label}] — chỉ giữ các code này theo đúng thứ tự,
+        đổi nhãn nếu có ``label``; mặc định mọi code, sắp tăng dần), ``base``.
+    ctx : _Ctx
+        Data + metadata đang được xây dựng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[dict, dict]
+        ({``<name>_<code>``: Series 1/0/trống}, metadata câu MA mới).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi thiếu ``sources``, câu nguồn không phải SA/MA, hoặc ``choices`` có
+        code không tồn tại trong các câu nguồn.
+    """
     sources = d.get("sources") or []
     if len(sources) < 1:
         raise DerivedConfigError(f"{where}: combine needs 'sources' (list of SA/MA questions)")
@@ -291,6 +652,36 @@ def _op_combine(d: dict, ctx: _Ctx, where: str):
 
 
 def _op_ranking_score(d: dict, ctx: _Ctx, where: str):
+    """Phép ``ranking_score``: câu multiplenumber = điểm của từng item trong 1 câu ranking.
+
+    Mỗi item (code trong ``choices_i18n``) có 1 cột ``<name>_n<code>`` = điểm
+    của vị trí mà respondent xếp item đó (lấy vị trí có điểm đầu tiên). Người
+    trong base nhưng không xếp item đó (hoặc xếp ở vị trí không có điểm) để
+    trống: trong bảng, "percent" của multiplenumber = % người xếp item ở 1 vị
+    trí có điểm, còn "mean" (base chung, thiếu = 0) = điểm trung bình trên base.
+
+    Parameters
+    ----------
+    d : dict
+        Định nghĩa: ``name``, ``question`` (label câu ranking), ``scores``
+        (tuỳ chọn, ``{vị trí: điểm}`` với vị trí 1..N; mặc định hạng 1 = N
+        điểm, ..., hạng N = 1 điểm, N = số cột rank), ``base``.
+    ctx : _Ctx
+        Data + metadata đang được xây dựng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[dict, dict]
+        ({``<name>_n<code>``: Series}, metadata câu multiplenumber mới).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi câu không phải ranking, không có cột rank trong rawdata, hoặc
+        ``scores`` có vị trí ngoài 1..N.
+    """
     q = d.get("question") or ""
     m = ctx.meta(q, where)
     if m.get("answer_type") != "ranking":
@@ -322,13 +713,45 @@ def _op_ranking_score(d: dict, ctx: _Ctx, where: str):
 
 
 def _op_rim_weight(d: dict, ctx: _Ctx, where: str):
-    """Rim weighting (raking / iterative proportional fitting).
+    """Phép ``rim_weight``: trọng số rim (raking / iterative proportional fitting).
 
-    ``targets``: [{"question": Q, "targets": {code: share}}] — shares in % or
-    proportions (each dimension is normalised to sum 1). Respondents inside
-    ``base`` get a weight (mean 1 over the base); a respondent with no answer
-    on a dimension is simply not adjusted on it. ``cap: [lo, hi]`` trims the
-    weights (relative to mean 1) after every iteration."""
+    ``targets``: [{"question": Q, "targets": {code: tỷ lệ}}] — tỷ lệ tính
+    theo % hoặc theo phần (mỗi chiều được chuẩn hoá về tổng = 1). Respondent
+    trong ``base`` nhận trọng số (trung bình = 1 trên base, ngoài base =
+    trống); respondent không trả lời 1 chiều thì đơn giản không được điều
+    chỉnh trên chiều đó. ``cap: [lo, hi]`` cắt trọng số (tương đối so với
+    trung bình 1) sau mỗi vòng lặp; cuối cùng lặp clip + chuẩn hoá lại để
+    vừa giữ cap vừa giữ trung bình 1.
+
+    Mỗi vòng: với từng chiều, nhân trọng số của nhóm code ``c`` với
+    ``share[c] * tổng / tổng_nhóm[c]``. Dừng khi chênh lệch lớn nhất giữa tỷ
+    lệ đạt được và mục tiêu < ``tolerance``. Không hội tụ → chỉ ghi warning.
+    Log hiệu suất ``efficiency = (Σw)² / (n · Σw²)``.
+
+    Parameters
+    ----------
+    d : dict
+        Định nghĩa: ``name``, ``targets`` (bắt buộc), ``base`` (tuỳ chọn),
+        ``max_iter`` (int, mặc định 100), ``tolerance`` (float, mặc định
+        1e-4), ``cap`` (``[lo, hi]`` với 0 ≤ lo ≤ 1 ≤ hi, tuỳ chọn).
+    ctx : _Ctx
+        Data + metadata đang được xây dựng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[dict, dict]
+        ({name: Series trọng số}, metadata câu NUM mới, kèm ``weight_info``
+        {iterations, converged, efficiency, min, max}).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi thiếu ``targets``, base rỗng, ``cap`` sai, tỷ lệ âm / toàn 0, có
+        code trong data mà không có target, code có target > 0 mà không có
+        respondent, hoặc code có respondent mà target = 0.
+    """
     dims = d.get("targets") or []
     if not dims:
         raise DerivedConfigError(f"{where}: rim_weight needs 'targets'")
@@ -413,9 +836,39 @@ def _op_rim_weight(d: dict, ctx: _Ctx, where: str):
 
 
 def _op_kmeans(d: dict, ctx: _Ctx, where: str):
-    """Segmentation variable (SA "Cluster 1..k") from k-means on numeric
-    columns/questions — same algorithm as the "kmeans" analysis, so the
-    analysis sheet profiles exactly these segments when given the same x/k/seed."""
+    """Phép ``kmeans``: biến phân khúc (SA "Cluster 1..k") từ k-means trên cột/câu số.
+
+    Dùng cùng thuật toán với phân tích "kmeans" (``analysis/methods.py``), nên
+    sheet phân tích sẽ mô tả đúng các phân khúc này khi dùng cùng x/k/seed.
+    Chỉ respondent trong ``base`` có đủ mọi giá trị (sau ``fillna``) mới được
+    gán cluster; còn lại trống. Câu MA/multiplenumber trong ``x`` được mở
+    thành các cột theo code.
+
+    Parameters
+    ----------
+    d : dict
+        Định nghĩa: ``name``, ``x`` (list tên cột hoặc label câu, bắt buộc),
+        ``k`` (int hoặc ``"auto"`` mặc định — chọn bằng điểm khuỷu (knee)
+        của WCSS trên k = 2..``max_k``), ``max_k`` (mặc định 8), ``scale``
+        (mặc định ``"zscore"``, xem ``prepare_cluster_matrix``), ``seed``
+        (mặc định 42), ``fillna`` (số, tuỳ chọn), ``base`` (tuỳ chọn).
+    ctx : _Ctx
+        Data + metadata đang được xây dựng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[dict, dict]
+        ({name: Series code cluster 1..k}, metadata câu SA mới với nhãn
+        "Nhóm i" / "Cluster i").
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi thiếu ``x``, câu trong ``x`` không tồn tại, hoặc có < 10 trường
+        hợp đầy đủ.
+    """
     from surveyflow.steps.analysis import methods as M
     refs = d.get("x") or []
     if not refs:
@@ -463,8 +916,26 @@ _OP_FN = {"recode": _op_recode, "compute": _op_compute, "count_ma": _op_count_ma
 # ── stack: one row per respondent × item (product test, multi-brand) ──────────
 
 def _rename_prefix(obj, old: str, new: str):
-    """Replace a leading ``old`` by ``new`` in column names / labels / keys
-    (recursively in lists and dicts), e.g. Q5_A_1 → LIKING_1."""
+    """Thay tiền tố ``old`` bằng ``new`` trong tên cột / label / key (đệ quy trong list và dict).
+
+    VD Q5_A_1 → LIKING_1. Chỉ thay khi chuỗi bằng đúng ``old`` hoặc bắt đầu
+    bằng ``old + "_"``. Dùng bởi ``_build_stack`` để đổi tên biến nguồn thành
+    tên biến stack.
+
+    Parameters
+    ----------
+    obj : Any
+        Chuỗi, list, dict (đệ quy cả key lẫn value), hoặc giá trị khác (trả nguyên).
+    old : str
+        Tiền tố cũ (label câu nguồn).
+    new : str
+        Tiền tố mới (tên biến stack).
+
+    Returns
+    -------
+    Any
+        Bản sao đã đổi tên, cùng kiểu với ``obj``.
+    """
     if isinstance(obj, str):
         return new + obj[len(old):] if obj == old or obj.startswith(old + "_") else obj
     if isinstance(obj, list):
@@ -475,12 +946,60 @@ def _rename_prefix(obj, old: str, new: str):
 
 
 def _question_cols(m: dict) -> list[str]:
+    """Danh sách mọi cột rawdata của 1 câu: ``rawdata_columns`` + ``rawdata_other_columns`` (không trùng).
+
+    Parameters
+    ----------
+    m : dict
+        Entry metadata của câu hỏi.
+
+    Returns
+    -------
+    list[str]
+        Tên cột, giữ thứ tự.
+    """
     cols = list(m.get("rawdata_columns") or [])
     cols += [c for c in (m.get("rawdata_other_columns") or []) if c not in cols]
     return cols
 
 
 def _build_stack(d: dict, ctx: _Ctx, where: str) -> "tuple[pd.DataFrame, dict]":
+    """Phép ``stack``: dựng 1 dataset riêng, mỗi dòng = 1 respondent × 1 item.
+
+    Dùng cho product test / nhiều brand: các câu lặp theo item (VD Q5_A, Q5_B)
+    được gộp thành 1 biến (VD LIKING). Với item thứ k, mỗi biến lấy cột của
+    ``sources[k]`` và đổi tên tiền tố thành ``name``. Một dòng item được giữ
+    khi khớp ``filter`` của item (nếu có), không thì khi có ít nhất 1 giá trị
+    không trống ở các biến (dòng rỗng bị bỏ). Giữ kèm cột hệ thống
+    (``task_id``, ``profile_status``, ``date_time``) và cột của các câu
+    ``keep``. Metadata mới gồm câu ID (SA, position 0), các câu ``keep`` và
+    các biến stack (position 10001, 10002...), cộng key ``"stack"`` {name,
+    id, n_items}.
+
+    Parameters
+    ----------
+    d : dict
+        Định nghĩa: ``name`` (tên dataset), ``id`` {name (mặc định
+        ``"STACK_ID"``), title}, ``items`` [{code, label, filter}],
+        ``variables`` [{name, title, sources: list label, đúng 1 câu mỗi
+        item}], ``keep`` (list label câu giữ nguyên, tuỳ chọn).
+    ctx : _Ctx
+        Data + metadata đang được xây dựng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, dict]
+        (DataFrame đã stack, metadata của dataset đó).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi thiếu ``items``/``variables``, số ``sources`` ≠ số item, tên
+        biến không hợp lệ, các câu nguồn khác ``answer_type`` hoặc khác bộ
+        cột (theo hậu tố), hoặc câu không tồn tại.
+    """
     id_cfg = d.get("id") or {}
     id_name = str(id_cfg.get("name") or "STACK_ID")
     items = d.get("items") or []
@@ -577,10 +1096,40 @@ _FT_COL_RE = re.compile(r"^(.+)_c(\d+)$")
 
 def load_ft_coded(df: pd.DataFrame, metadata: dict, data_dir: "str | Path") \
         -> "tuple[pd.DataFrame, dict]":
-    """Add every coded FT question of ``data_dir/ft_coded.csv`` as an MA
-    question labelled ``<Q>_OE`` (columns ``<Q>_OE_<code>``), labels from
-    ``ft_codelist_<Q>.json``. Respondents not in the file stay empty (not
-    asked). Returns inputs unchanged when the file does not exist."""
+    """Thêm mọi câu FT đã code trong ``data_dir/ft_coded.csv`` thành câu MA ``<Q>_OE``.
+
+    Cột ``<Q>_c<code>`` của ft_coded.csv → cột ``<Q>_OE_<code>``; nhãn code
+    và tiêu đề lấy từ ``ft_codelist_<Q>.json`` (không có file → "Code N" và
+    ``question_i18n`` của câu gốc). Ghép theo ``resp_id`` == ``task_id``
+    (``resp_id`` trùng → giữ dòng cuối). Respondent không có trong file để
+    trống (coi như không được hỏi). Câu mới có position = position lớn nhất
+    + 500 trở đi. Trả nguyên input khi file không tồn tại, không có cột dạng
+    ``<Q>_c<code>``, hoặc không ``resp_id`` nào khớp (kèm warning). Input
+    không bị sửa.
+
+    Gọi bởi ``Pipeline._apply_derived`` trước ``apply_derived`` (Workflow C).
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Rawdata, phải có cột ``task_id``.
+    metadata : dict
+        Metadata đầy đủ (key ``"questions"``).
+    data_dir : str | Path
+        Thư mục ``data/`` chứa ``ft_coded.csv`` và ``ft_codelist_<Q>.json``.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, dict]
+        (df + cột ``<Q>_OE_<code>``, metadata + câu ``ft_<Q>_OE``).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi ft_coded.csv thiếu cột ``resp_id``, rawdata không có ``task_id``,
+        label ``<Q>_OE`` đã tồn tại trong metadata, hoặc cột mới trùng cột
+        rawdata.
+    """
     data_dir = Path(data_dir)
     path = data_dir / FT_CODED_FILE
     if not path.exists():
@@ -650,12 +1199,42 @@ def load_ft_coded(df: pd.DataFrame, metadata: dict, data_dir: "str | Path") \
 
 def apply_derived(df: pd.DataFrame, metadata: dict, config: list[dict],
                   datasets_out: "dict | None" = None) -> "tuple[pd.DataFrame, dict]":
-    """Return (df + derived columns, metadata + derived questions). Inputs are
-    not modified. Raises DerivedConfigError on any invalid definition.
+    """Áp dụng toàn bộ derived.json, trả về (df + cột phái sinh, metadata + câu phái sinh).
 
-    ``stack`` definitions do not change the main data: each builds a separate
-    dataset ``(df, metadata)`` stored in *datasets_out* under its name (a
-    table item selects it with ``"dataset": "<name>"``)."""
+    Hàm chính của module — ``Pipeline._apply_derived`` gọi sau
+    ``load_ft_coded`` + ``load_derived_config``. Input không bị sửa (làm việc trên bản copy).
+    Định nghĩa chạy theo thứ tự; mỗi biến mới được thêm vào metadata với key
+    ``derived_<name>``, ``position`` = position lớn nhất + 1000 trở đi,
+    ``derived: {"op": op}``, và tra cứu được ngay ở định nghĩa sau.
+
+    Định nghĩa ``stack`` không thay đổi data chính: mỗi định nghĩa dựng 1
+    dataset riêng ``(df, metadata)`` lưu vào *datasets_out* theo tên của nó
+    (table item chọn dataset bằng ``"dataset": "<name>"``).
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Rawdata gốc.
+    metadata : dict
+        Metadata gốc (key ``"questions"``).
+    config : list[dict]
+        List định nghĩa (từ ``load_derived_config``). Rỗng → trả nguyên input.
+    datasets_out : dict | None, default None
+        Dict nhận các dataset ``stack`` ({name: (df, metadata)}). ``None`` →
+        stack vẫn được dựng (để kiểm tra lỗi) nhưng bị bỏ đi.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, dict]
+        (df + cột phái sinh, metadata + câu phái sinh).
+
+    Raises
+    ------
+    DerivedConfigError
+        Khi có bất kỳ định nghĩa nào không hợp lệ: ``name`` sai định dạng
+        hoặc đã tồn tại, ``op`` không thuộc ``OPS``, dataset stack trùng tên,
+        cột mới trùng cột rawdata, hoặc lỗi riêng của từng phép.
+    """
     if not config:
         return df, metadata
     md = json.loads(json.dumps(metadata))           # deep copy

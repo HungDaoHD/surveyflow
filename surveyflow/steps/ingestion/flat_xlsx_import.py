@@ -1,72 +1,61 @@
-"""Convert a flat "Question" + "Data" 2-sheet Excel workbook into the
-standard MCP pair (``definition.json`` + ``data_export.csv``), so the rest
-of the ingestion pipeline (``metadata_parser.parse_metadata`` +
-``export_parser.parse_export_csv``/``convert_export_to_rawdata``) runs
-completely unchanged.
+"""Chuyển 1 workbook Excel phẳng 2 sheet "Question" + "Data" thành cặp MCP chuẩn
+(``definition.json`` + ``data_export.csv``), để phần còn lại của pipeline ingestion
+(``metadata_parser.parse_metadata`` + ``export_parser.parse_export_csv``/
+``convert_export_to_rawdata``) chạy hoàn toàn không đổi.
 
-Why this exists
-----------------
-Some surveys arrive as a single ``.xlsx`` with 2 sheets instead of the
-standard ``get_survey_definition`` JSON + QMe "code"-format
-``data_export.csv``:
+Cũng nhận file ``.zip`` export của QMe (1 CSV "Question" + 1 CSV data, cùng layout với
+2 sheet trên). Được CLI gọi qua tuỳ chọn ``--xlsx-input`` (``surveyflow/cli.py``).
 
-- **"Question"** sheet: one row per question OR per sub-item (choice /
-  matrix row / rank-pool item / MA choice). Columns: ``Name of items``,
-  ``Question type`` (``SA``/``MA``/``FT``/``RANKING``), ``Question(Matrix)``
-  (shared question text when the row is one of several sub-items),
-  ``Question(Normal)`` (the question text, or the row/choice label when
-  ``Question(Matrix)`` is set), then choice texts in the numbered columns.
-- **"Data"** sheet: DOES match the standard QMe "code" export layout (the
-  header row's first cell is ``"Approve"``) - just embedded as a sheet
-  instead of a standalone CSV.
+Vì sao có module này
+--------------------
+Một số survey đến dưới dạng 1 file ``.xlsx`` duy nhất gồm 2 sheet, thay vì JSON chuẩn
+của ``get_survey_definition`` + ``data_export.csv`` định dạng "code" của QMe:
 
-Grouping heuristics (how a "Question" sheet gets turned into definition
-questions)
-----------------------------------------------------------------------
-For every column in the **real** Data-sheet header (the source of truth for
-what columns actually exist - some Question-sheet sub-item groups collapse
-into fewer real columns, see below):
+- Sheet **"Question"**: mỗi dòng là 1 câu hỏi HOẶC 1 sub-item (lựa chọn / row matrix /
+  item trong pool xếp hạng / lựa chọn MA). Các cột: ``Name of items``,
+  ``Question type`` (``SA``/``MA``/``FT``/``RANKING``), ``Question(Matrix)`` (nội dung
+  câu hỏi dùng chung khi dòng là 1 trong nhiều sub-item), ``Question(Normal)`` (nội dung
+  câu hỏi, hoặc nhãn row/lựa chọn khi ``Question(Matrix)`` có giá trị), sau đó là text
+  các lựa chọn trong các cột đánh số.
+- Sheet **"Data"**: KHỚP với layout export "code" chuẩn của QMe (ô đầu của dòng header
+  là ``"Approve"``) — chỉ là được nhúng thành sheet thay vì CSV riêng.
 
-1. Strip a trailing ``_{digits}`` or ``_o{digits}`` suffix to get a "base"
-   label and group columns sharing that base.
-2. A group of 1 column, found by its exact name in the Question sheet
-   → standalone SA/FT question.
-3. A group of 1 column, NOT found by its exact name, but where the
-   Question sheet lists MULTIPLE rows whose name starts with
-   ``"{base}_"`` → the real export collapsed a multi-item group into one
-   column but QMe's own multiplenumber sub-label patch
-   (``export_parser._patch_multiplenumber_headers``) will re-expand it into
-   per-category ``{base}_n{k}`` columns at parse time - modeled as
-   ``multiplenumber``.
-4. A group of 2+ columns, all type ``RANKING`` in the Question sheet → a
-   ranking question; every row in the group repeats the SAME full item pool
-   (verified against several example surveys), so choices are read from
-   just the first row.
-5. A group of 2+ columns, all type ``MA`` → a multiple-choice question;
-   ``Question(Normal)`` is the SHARED question text (repeated per row) and
-   the actual choice label is the row's first choice-column value.
-6. A group of 2+ columns, all type ``SA``, sharing the same
-   ``Question(Matrix)`` text → a ``Matrix_SA`` question: rows keyed by the
-   numeric suffix, row label = ``Question(Normal)``, columns = the choice
-   list (verified identical across the group's rows).
-7. ``_o{n}`` suffixed columns mark an "other-specify" free-text field tied
-   to choice code ``n`` of the group's flat choices - flagged
-   ``is_other: true`` in ``choices_i18n``.
+Heuristic gom nhóm (cách sheet "Question" được chuyển thành câu hỏi trong definition)
+-------------------------------------------------------------------------------------
+Với mỗi cột trong header **thật** của sheet Data (nguồn sự thật về những cột thực sự
+tồn tại — một số nhóm sub-item ở sheet Question bị gộp thành ít cột thật hơn, xem dưới):
 
-Known limitations (surfaced via the returned ``warnings`` list - always
-review them):
+1. Bỏ hậu tố ``_{digits}`` hoặc ``_o{digits}`` ở cuối để lấy label "base" và gom các
+   cột có chung base.
+2. Nhóm 1 cột, tìm thấy đúng tên trong sheet Question → câu SA/FT độc lập.
+3. Nhóm 1 cột, KHÔNG tìm thấy đúng tên, nhưng sheet Question liệt kê NHIỀU dòng có tên
+   bắt đầu bằng ``"{base}_"`` → export thật đã gộp nhóm nhiều item thành 1 cột, nhưng
+   bản vá sub-label multiplenumber của chính QMe
+   (``export_parser._patch_multiplenumber_headers``) sẽ bung lại thành các cột
+   ``{base}_n{k}`` theo từng category lúc parse — mô hình hoá thành ``multiplenumber``.
+4. Nhóm 2+ cột, tất cả type ``RANKING`` trong sheet Question → câu ranking; mọi dòng
+   trong nhóm lặp lại CÙNG 1 pool item đầy đủ (đã kiểm chứng trên vài survey mẫu), nên
+   lựa chọn chỉ đọc từ dòng đầu tiên.
+5. Nhóm 2+ cột, tất cả type ``MA`` → câu nhiều lựa chọn; ``Question(Normal)`` là nội dung
+   câu hỏi DÙNG CHUNG (lặp lại ở mỗi dòng) và nhãn lựa chọn thật là giá trị cột lựa chọn
+   đầu tiên của dòng đó.
+6. Nhóm 2+ cột, tất cả type ``SA``, chung text ``Question(Matrix)`` → câu ``Matrix_SA``:
+   row đánh key theo hậu tố số, nhãn row = ``Question(Normal)``, columns = danh sách lựa
+   chọn (đã kiểm chứng giống hệt nhau giữa các row của nhóm).
+7. Cột có hậu tố ``_o{n}`` đánh dấu ô text "khác - ghi rõ" gắn với code lựa chọn ``n``
+   trong choices phẳng của nhóm — gắn cờ ``is_other: true`` trong ``choices_i18n``.
 
-- Only the 4 answer types actually observed so far (``SA``, ``MA``, ``FT``,
-  ``RANKING``) are handled. Any other value in the "Question type" column
-  is skipped with a warning rather than guessed at.
-- No vi/en translation is available in the source sheet - question_i18n /
-  choices_i18n duplicate the same text into both "vi" and "en".
-- Interviewer-only fields (question text matching ``[interviewer`` /
-  ``do not ask``) and photo-upload fields (label ending in ``_PHOTO``) are
-  excluded from ``definition["questions"]`` entirely (never asked to a
-  respondent / not meaningful in a data table) - this is a naming-pattern
-  heuristic, not a guarantee; check the warnings if a survey's photo/
-  interviewer fields use a different naming convention.
+Giới hạn đã biết (được báo qua danh sách ``warnings`` trả về — luôn xem lại):
+
+- Chỉ xử lý 4 answer type đã thực sự gặp (``SA``, ``MA``, ``FT``, ``RANKING``). Mọi giá
+  trị khác trong cột "Question type" bị skip kèm warning thay vì đoán.
+- Sheet nguồn không có bản dịch vi/en — question_i18n / choices_i18n nhân đôi cùng 1
+  text vào cả "vi" lẫn "en".
+- Field chỉ dành cho phỏng vấn viên (nội dung câu khớp ``[interviewer`` /
+  ``do not ask``) và field upload ảnh (label kết thúc bằng ``_PHOTO``) bị loại hẳn khỏi
+  ``definition["questions"]`` (không bao giờ hỏi respondent / không có ý nghĩa trong
+  data table) — đây là heuristic theo mẫu đặt tên, không phải đảm bảo; kiểm tra
+  warnings nếu field ảnh/phỏng vấn viên của survey dùng quy ước đặt tên khác.
 """
 from __future__ import annotations
 
@@ -99,10 +88,25 @@ _INTERVIEWER_ONLY_RE = re.compile(r"\[interviewer|do not ask", re.IGNORECASE)
 
 
 def _is_photo_label(label: str) -> bool:
+    """Trả True nếu *label* (str) là field ảnh: kết thúc bằng ``_PHOTO`` hoặc bằng ``PHOTO`` (không phân biệt hoa/thường)."""
     return label.upper().endswith("_PHOTO") or label.upper() == "PHOTO"
 
 
 def _base_and_kind(col: str) -> tuple[str, "int | None", str]:
+    """Tách tên cột thành (base, số hậu tố, loại).
+
+    ``"Q5_o9"`` → ``("Q5", 9, "other")``; ``"Q5_3"`` → ``("Q5", 3, "idx")``;
+    ``"Q5"`` → ``("Q5", None, "plain")``.
+
+    Parameters
+    ----------
+    col : str
+        Tên cột trong header thật của sheet Data.
+
+    Returns
+    -------
+    tuple[str, int | None, str]
+    """
     m = _SUFFIX_OTHER.match(col)
     if m:
         return m.group(1), int(m.group(2)), "other"
@@ -113,12 +117,41 @@ def _base_and_kind(col: str) -> tuple[str, "int | None", str]:
 
 
 def read_question_sheet(ws) -> dict[str, dict]:
-    """openpyxl worksheet (the "Question" sheet) -> {name: item dict}."""
+    """Đọc worksheet openpyxl (sheet "Question") → ``{name: item dict}``.
+
+    Wrapper của ``read_question_rows``; được ``convert_xlsx_to_mcp`` gọi với file .xlsx.
+
+    Parameters
+    ----------
+    ws : openpyxl.worksheet.worksheet.Worksheet
+        Sheet "Question".
+
+    Returns
+    -------
+    dict[str, dict]
+        Xem ``read_question_rows``.
+    """
     return read_question_rows(list(ws.iter_rows(values_only=True)))
 
 
 def read_question_rows(rows: list) -> dict[str, dict]:
-    """Rows of the "Question" table (header row first) -> {name: item dict}."""
+    """Các dòng của bảng "Question" (dòng header đầu tiên) → ``{name: item dict}``.
+
+    Bỏ dòng header và các dòng có ô đầu rỗng. Mỗi item gồm: ``name`` (cột 1),
+    ``qtype`` (cột 2), ``matrix_text`` (cột 3 — Question(Matrix)), ``normal_text``
+    (cột 4 — Question(Normal)), ``choices`` (các ô khác rỗng từ cột 5 trở đi). Tên trùng →
+    dòng sau ghi đè dòng trước.
+
+    Parameters
+    ----------
+    rows : list
+        List các tuple/list giá trị dòng (từ openpyxl ``values_only=True`` hoặc
+        ``csv.reader``).
+
+    Returns
+    -------
+    dict[str, dict]
+    """
     items: dict[str, dict] = {}
     for r in rows[1:]:
         if not r or not r[0]:
@@ -135,17 +168,46 @@ def read_question_rows(rows: list) -> dict[str, dict]:
 
 
 def dump_data_sheet_to_csv(ws, out_path: Path) -> None:
-    """Write the "Data" sheet to CSV, sanitizing embedded newlines (Alt+Enter
-    cells) that would otherwise break the line-based header/data-row
-    detection in ``export_parser.parse_export_csv`` (which splits on
-    physical newlines, not real CSV row boundaries)."""
+    """Ghi sheet "Data" ra CSV, làm sạch các ký tự xuống dòng trong ô (ô Alt+Enter).
+
+    Nếu không làm sạch, xuống dòng trong ô sẽ phá cơ chế dò header/dòng data theo từng
+    dòng của ``export_parser.parse_export_csv`` (hàm đó tách theo newline vật lý, không
+    theo ranh giới dòng CSV thật). Wrapper của ``dump_rows_to_csv``.
+
+    Parameters
+    ----------
+    ws : openpyxl.worksheet.worksheet.Worksheet
+        Sheet "Data".
+    out_path : Path
+        Đường dẫn file CSV đích (thường ``mcp_dir/data_export.csv``).
+
+    Returns
+    -------
+    None
+    """
     dump_rows_to_csv(ws.iter_rows(values_only=True), out_path)
 
 
 def dump_rows_to_csv(rows, out_path: Path) -> None:
-    """Write data rows to CSV with embedded newlines replaced by spaces."""
+    """Ghi các dòng data ra CSV, thay mọi ký tự xuống dòng trong ô bằng khoảng trắng.
+
+    File ghi với encoding ``utf-8-sig`` (có BOM cho Excel). Được
+    ``dump_data_sheet_to_csv`` (xlsx) và ``convert_xlsx_to_mcp`` (zip) gọi.
+
+    Parameters
+    ----------
+    rows : Iterable
+        Iterable các dòng (tuple/list giá trị); ``None`` → ``""``.
+    out_path : Path
+        Đường dẫn file CSV đích (bị ghi đè).
+
+    Returns
+    -------
+    None
+    """
 
     def _clean(v: object) -> str:
+        """Chuyển giá trị ô *v* thành chuỗi, None → ``""``, xuống dòng → khoảng trắng."""
         if v is None:
             return ""
         return str(v).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
@@ -157,7 +219,22 @@ def dump_rows_to_csv(rows, out_path: Path) -> None:
 
 
 def _find_real_header(csv_path: Path) -> list[str]:
-    """Return the column list from the row whose first field is 'Approve'."""
+    """Trả về danh sách cột (đã strip) từ dòng có field đầu tiên là ``'Approve'``.
+
+    Parameters
+    ----------
+    csv_path : Path
+        File data_export.csv vừa ghi (encoding ``utf-8-sig``).
+
+    Returns
+    -------
+    list[str]
+
+    Raises
+    ------
+    RuntimeError
+        Khi không tìm thấy dòng header (field đầu == ``'Approve'``).
+    """
     with open(csv_path, encoding="utf-8-sig") as f:
         for line in f:
             row = next(csv.reader([line]), [])
@@ -172,12 +249,33 @@ def build_definition_from_flat_questions(
     survey_id: int = 1,
     survey_title: str = "",
 ) -> tuple[dict, list[str]]:
-    """Core heuristic converter — see module docstring for the grouping rules.
+    """Bộ chuyển đổi heuristic lõi — xem docstring của module cho các quy tắc gom nhóm.
 
-    Returns (definition_dict, warnings) where definition_dict has the same
-    shape as ``get_survey_definition``'s response
-    (``{"survey": {...}, "questions": [...]}``), consumable directly by
-    ``metadata_parser.parse_metadata``.
+    Được ``convert_xlsx_to_mcp`` gọi. Bỏ qua cột rỗng và cột hệ thống
+    (``QME_SYSTEM_COLS``), gom cột theo base rồi sinh câu hỏi theo thứ tự xuất hiện trong
+    header. ``question_id`` được đánh tuần tự từ 100001, ``position`` từ 1. Mã ``type``/
+    ``input_type`` sinh ra (theo quy ước QMe): FT = (1, 0), multiplenumber = (1, 100),
+    SA = (2, 0), MA = (3, 0), Matrix_SA = (4, 0), ranking = (6, 0).
+
+    Parameters
+    ----------
+    q_items : dict[str, dict]
+        Kết quả ``read_question_rows`` / ``read_question_sheet``.
+    real_header : list[str]
+        Header thật của sheet Data (từ ``_find_real_header``).
+    survey_id : int, default 1
+        Ghi vào ``definition["survey"]["survey_id"]``.
+    survey_title : str, default ""
+        Ghi vào ``title`` và ``english_title`` của ``definition["survey"]``.
+
+    Returns
+    -------
+    tuple[dict, list[str]]
+        ``(definition_dict, warnings)`` — definition_dict có cùng cấu trúc với response
+        của ``get_survey_definition`` (``{"survey": {...}, "questions": [...]}``), dùng
+        trực tiếp được cho ``metadata_parser.parse_metadata``; warnings liệt kê mọi cột
+        bị skip/loại/giả định (tiền tố ``[skip]``, ``[exclude photo]``,
+        ``[exclude interviewer-only]``, ``[assume multiplenumber]``, ``[warn]``).
     """
     groups: dict[str, list[tuple[str, "int|None", str]]] = {}
     order: list[str] = []
@@ -230,6 +328,7 @@ def build_definition_from_flat_questions(
                     continue
 
                 def _suffix_num(k: str) -> int:
+                    """Lấy số hậu tố ``_{digits}`` cuối của tên *k*; không có → 0."""
                     m = re.search(r"_(\d+)$", k)
                     return int(m.group(1)) if m else 0
 
@@ -378,7 +477,24 @@ def build_definition_from_flat_questions(
 
 
 def _apply_other(q: dict, other_cols: list[tuple[str, int]], warnings: list[str]) -> None:
-    ci = q.get("choices_i18n", {})
+    """Gắn cờ ``is_other: true`` cho các lựa chọn có cột ``_o{code}`` tương ứng.
+
+    Được ``build_definition_from_flat_questions`` gọi cho câu SA đơn và câu MA.
+
+    Parameters
+    ----------
+    q : dict
+        Câu hỏi definition đang dựng; ``q["choices_i18n"]`` bị sửa in-place.
+    other_cols : list[tuple[str, int]]
+        Các cặp (tên cột other, code lựa chọn) của nhóm.
+    warnings : list[str]
+        Danh sách warning, được append khi code không có trong ``choices_i18n``.
+
+    Returns
+    -------
+    None
+    """
+    ci =q.get("choices_i18n", {})
     for other_col, code in other_cols:
         key = str(code)
         if key in ci:
@@ -391,9 +507,29 @@ def _apply_other(q: dict, other_cols: list[tuple[str, int]], warnings: list[str]
 
 
 def _read_qme_zip(zip_path: Path) -> "tuple[list, list]":
-    """(question rows, data rows) from a QMe .zip export: one CSV whose name
-    contains "Question" (the Question table) and one data CSV (same layout as
-    the "Data" sheet)."""
+    """Đọc file .zip export của QMe → (các dòng Question, các dòng data).
+
+    Zip phải chứa đúng 1 CSV có tên chứa "Question" (bảng Question, không phân biệt
+    hoa/thường) và đúng 1 CSV data (cùng layout với sheet "Data"). Đọc với encoding
+    ``utf-8-sig``. Được ``convert_xlsx_to_mcp`` gọi khi input có đuôi ``.zip``.
+
+    Parameters
+    ----------
+    zip_path : Path
+        Đường dẫn file .zip.
+
+    Returns
+    -------
+    tuple[list, list]
+        ``(q_rows, data_rows)`` — list các dòng (list chuỗi) từ ``csv.reader``.
+
+    Raises
+    ------
+    ValueError
+        Khi zip không có đúng 1 CSV Question và 1 CSV data.
+    zipfile.BadZipFile
+        Khi file không phải zip hợp lệ.
+    """
     import io
     import zipfile
 
@@ -419,13 +555,36 @@ def convert_xlsx_to_mcp(
     survey_title: str = "",
     survey_id: int = 1,
 ) -> dict:
-    """Read *xlsx_path* (a "Question"+"Data" 2-sheet workbook) and write
-    ``definition.json`` + ``data_export.csv`` into *mcp_dir*, ready for the
-    standard ``surveyflow-run --mcp-dir ... --export-csv ...`` ingestion
-    flow (or the ``--xlsx-input`` shortcut, which calls this directly).
+    """Đọc *xlsx_path* (workbook 2 sheet "Question"+"Data", hoặc .zip QMe) và ghi
+    ``definition.json`` + ``data_export.csv`` vào *mcp_dir*.
 
-    Returns ``{"definition_path", "data_export_path", "warnings": [...]}``.
-    Always review ``warnings`` — they flag every skipped/assumed column.
+    Kết quả sẵn sàng cho luồng ingestion chuẩn ``surveyflow-run --mcp-dir ...
+    --export-csv ...`` (hoặc lối tắt ``--xlsx-input``, vốn gọi thẳng hàm này). Tạo
+    *mcp_dir* nếu chưa có; ghi đè 2 file đích.
+
+    Parameters
+    ----------
+    xlsx_path : str | Path
+        File .xlsx (phải có đủ 2 sheet "Question" và "Data") hoặc file .zip export QMe.
+    mcp_dir : str | Path
+        Thư mục đích (VD ``output/SURVEY_NAME/mcp``).
+    survey_title : str, default ""
+        Tiêu đề survey ghi vào definition; rỗng → dùng tên file (``xlsx_path.stem``).
+    survey_id : int, default 1
+        survey_id ghi vào definition.
+
+    Returns
+    -------
+    dict
+        ``{"definition_path": str, "data_export_path": str, "warnings": [...]}``.
+        Luôn xem lại ``warnings`` — chúng đánh dấu mọi cột bị skip/giả định.
+
+    Raises
+    ------
+    ValueError
+        Khi file .xlsx thiếu sheet "Question" hoặc "Data", hoặc zip không đúng cấu trúc.
+    RuntimeError
+        Khi data_export.csv không có dòng header bắt đầu bằng ``'Approve'``.
     """
     xlsx_path = Path(xlsx_path)
     mcp_dir   = Path(mcp_dir)

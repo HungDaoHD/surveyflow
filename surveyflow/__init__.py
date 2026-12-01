@@ -1,4 +1,9 @@
-"""SurveyFlow – Survey data pipeline."""
+"""SurveyFlow – pipeline xử lý dữ liệu khảo sát QMe (rawdata.csv + metadata.json + datatable.xlsx).
+
+Export các API công khai chính: ``Pipeline``, ``PipelineConfig``, ``QMeClient`` và các
+step ``FetchStep``, ``IngestionStep``, ``TableStep``, ``QualityStep``, ``AppendixStep``;
+kèm ``__version__`` của package.
+"""
 
 from surveyflow.core.config import PipelineConfig
 from surveyflow.pipeline import Pipeline

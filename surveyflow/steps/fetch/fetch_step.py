@@ -1,25 +1,28 @@
-"""FetchStep — fetches survey definition + response data from a QMe MCP client.
+"""FetchStep — lấy survey definition + dữ liệu trả lời từ 1 QMe MCP client và lưu vào mcp/.
 
-Two modes
----------
-``rows``   (default)
-    Calls ``get_survey_definition`` then pages through ``get_survey_rows``
-    (offset += limit until ``has_more`` is false).
-    Saves:
+Step này không nằm trong ``Pipeline.run`` mặc định; gọi tay ``FetchStep().run(context)``
+trước khi chạy pipeline (output của nó là input cho IngestionStep).
+
+Hai chế độ (mode)
+-----------------
+``rows``   (mặc định)
+    Gọi ``get_survey_definition`` rồi lật trang qua ``get_survey_rows``
+    (offset += số dòng nhận được cho tới khi ``has_more`` là false).
+    Lưu:
       - ``<mcp_dir>/definition.json``
       - ``<mcp_dir>/rows_page_1.json``, ``rows_page_2.json``, …
 
 ``export``
-    Calls ``get_survey_definition`` then triggers a full-export job via
-    ``prepare_survey_data_file``, polls until ready, and reads the CSV
-    in chunks via ``read_survey_data_file``.
-    Saves:
+    Gọi ``get_survey_definition`` rồi kích hoạt job export toàn bộ qua
+    ``prepare_survey_data_file``, poll cho tới khi ready, và đọc CSV theo từng
+    chunk qua ``read_survey_data_file``.
+    Lưu:
       - ``<mcp_dir>/definition.json``
       - ``<mcp_dir>/data_export.csv``
 
 Client interface (duck-typed)
 -----------------------------
-The ``client`` object passed via context must expose:
+Object ``client`` truyền qua context phải có các method:
 
     client.get_survey_definition(survey_id)
     client.get_survey_rows(survey_id, date_from, date_to,
@@ -28,30 +31,33 @@ The ``client`` object passed via context must expose:
     client.get_survey_data_file_status(job_id)
     client.read_survey_data_file(job_id, file, offset, limit)
 
-Context inputs
---------------
-client          : object  duck-typed MCP client (required)
-survey_id       : int     QMe survey ID (required)
-mcp_dir         : str     destination folder for saved files (required)
-mode            : str     "rows" (default) or "export"
-date_from       : str     YYYY-MM-DD, default "2020-01-01"  (rows mode)
-date_to         : str     YYYY-MM-DD, default "2030-12-31"  (rows mode)
-rows_limit      : int     page size for rows mode, default 200, max 200
-profile_status  : list    e.g. ["approved"], default ["approved"] (rows mode)
-force_refresh   : bool    whether to force a fresh export job (export mode)
-chunk_limit     : int     rows per chunk in export mode, default 500
+Nếu client có thêm ``fetch_rows`` / ``export_csv`` (như ``QMeClient``) thì toàn bộ luồng
+chạy trong 1 MCP session duy nhất; không có thì gọi từng method ở trên (mỗi lần 1 session).
+
+Context inputs (key đọc)
+------------------------
+client          : object  MCP client duck-typed (bắt buộc)
+survey_id       : int     QMe survey ID (bắt buộc)
+mcp_dir         : str     thư mục đích để lưu file (bắt buộc)
+mode            : str     "rows" (mặc định) hoặc "export"
+date_from       : str     YYYY-MM-DD, mặc định "2020-01-01"  (rows mode)
+date_to         : str     YYYY-MM-DD, mặc định "2030-12-31"  (rows mode)
+rows_limit      : int     số dòng mỗi trang ở rows mode, mặc định 200, tối đa 200
+profile_status  : list    VD ["approved"], mặc định ["approved"] (rows mode)
+force_refresh   : bool    có ép tạo job export mới không (export mode), mặc định False
+chunk_limit     : int     số dòng mỗi chunk ở export mode, mặc định 500
 
 Context outputs (rows mode)
 ---------------------------
-mcp_dir         : str     path where files were saved
-definition      : dict    parsed definition.json
-rows_pages      : list    list of parsed rows_page_*.json dicts
+mcp_dir         : str     đường dẫn thư mục đã lưu file
+definition      : dict    definition.json đã parse
+rows_pages      : list    list các dict rows_page_*.json đã parse
 
 Context outputs (export mode)
 ------------------------------
-mcp_dir         : str     path where files were saved
-definition      : dict    parsed definition.json
-export_csv      : str     path to saved data_export.csv
+mcp_dir         : str     đường dẫn thư mục đã lưu file
+definition      : dict    definition.json đã parse
+export_csv      : str     đường dẫn data_export.csv đã lưu
 """
 
 from __future__ import annotations
@@ -70,8 +76,36 @@ logger = logging.getLogger(__name__)
 
 
 class FetchStep(Step):
+    """Step tải definition + data của 1 survey từ QMe MCP và lưu vào ``mcp_dir``.
+
+    Xem module docstring để biết đầy đủ các key context đọc/ghi và 2 chế độ
+    ``rows`` / ``export``. Thường dùng: dựng ``QMeClient`` → gọi
+    ``FetchStep().run({"client": ..., "survey_id": ..., "mcp_dir": ..., "mode": "export"})``
+    → dùng ``definition`` + ``export_csv`` cho ``PipelineConfig``.
+    """
 
     def run(self, context: dict[str, Any]) -> dict[str, Any]:
+        """Chạy fetch theo ``context["mode"]`` (``"export"`` hoặc mặc định ``"rows"``).
+
+        Parameters
+        ----------
+        context : dict[str, Any]
+            Context chứa các key input (xem module docstring). ``mode == "export"`` →
+            ``_fetch_export``; giá trị khác → ``_fetch_rows``.
+
+        Returns
+        -------
+        dict[str, Any]
+            Context đã ghi ``mcp_dir``, ``definition`` và ``rows_pages`` (rows mode)
+            hoặc ``export_csv`` (export mode).
+
+        Raises
+        ------
+        KeyError
+            Thiếu ``client``, ``survey_id`` hoặc ``mcp_dir`` trong context.
+        RuntimeError
+            Lỗi job export (xem ``_fetch_export``).
+        """
         mode = context.get("mode", "rows")
         if mode == "export":
             return self._fetch_export(context)
@@ -80,6 +114,28 @@ class FetchStep(Step):
     # ── rows mode ─────────────────────────────────────────────────────────────
 
     def _fetch_rows(self, context: dict[str, Any]) -> dict[str, Any]:
+        """Rows mode: lấy definition + mọi trang ``get_survey_rows`` và lưu ra file JSON.
+
+        Được ``run()`` gọi khi mode khác ``"export"``. Nếu client có ``fetch_rows``
+        (``QMeClient``) → lấy hết trong 1 session; ngược lại (client duck-typed, VD
+        trong test) gọi ``get_survey_definition`` rồi lặp ``get_survey_rows``
+        (``format="code"``) tối đa 500 trang, dừng khi ``has_more`` false hoặc trang
+        trả 0 dòng. Ghi ``definition.json`` và ``rows_page_{n}.json`` vào ``mcp_dir``
+        (tạo thư mục nếu chưa có).
+
+        Parameters
+        ----------
+        context : dict[str, Any]
+            Đọc ``client``, ``survey_id``, ``mcp_dir``, ``date_from`` (mặc định
+            ``"2020-01-01"``), ``date_to`` (mặc định ``"2030-12-31"``), ``rows_limit``
+            (mặc định 200), ``profile_status`` (mặc định ``["approved"]``).
+
+        Returns
+        -------
+        dict[str, Any]
+            Context đã ghi ``mcp_dir`` (str), ``definition`` (dict), ``rows_pages``
+            (list[dict]).
+        """
         client         = context["client"]
         survey_id      = context["survey_id"]
         mcp_dir        = Path(context["mcp_dir"])
@@ -161,6 +217,34 @@ class FetchStep(Step):
     # ── export mode ───────────────────────────────────────────────────────────
 
     def _fetch_export(self, context: dict[str, Any]) -> dict[str, Any]:
+        """Export mode: lấy definition + toàn bộ data CSV qua job export, lưu data_export.csv.
+
+        Được ``run()`` gọi khi ``mode == "export"``. Ghi ``definition.json``; sau đó
+        nếu client có ``export_csv`` (``QMeClient``) → prepare + poll + read trong 1
+        session; ngược lại gọi ``prepare_survey_data_file`` (``format="code"``), poll
+        ``get_survey_data_file_status`` tối đa 120 lần (mỗi lần chờ
+        ``retry_after_seconds``, mặc định 5, tối đa 60 giây) rồi đọc chunk bằng
+        ``_read_all_chunks``. CSV được ghi với encoding ``utf-8-sig`` (BOM để Excel mở
+        đúng UTF-8).
+
+        Parameters
+        ----------
+        context : dict[str, Any]
+            Đọc ``client``, ``survey_id``, ``mcp_dir``, ``force_refresh`` (mặc định
+            ``False``), ``chunk_limit`` (mặc định 500).
+
+        Returns
+        -------
+        dict[str, Any]
+            Context đã ghi ``mcp_dir`` (str), ``definition`` (dict), ``export_csv``
+            (str, đường dẫn data_export.csv).
+
+        Raises
+        ------
+        RuntimeError
+            ``prepare_survey_data_file`` không trả ``job_id``; job có status
+            ``"error"``; hoặc job chưa ready sau 120 lần poll.
+        """
         client        = context["client"]
         survey_id     = context["survey_id"]
         mcp_dir       = Path(context["mcp_dir"])
@@ -241,13 +325,36 @@ class FetchStep(Step):
     @staticmethod
     def _read_all_chunks(client: Any, job_id: int,
                          file_type: str, limit: int) -> str:
-        """Read all chunks for *file_type*, return assembled CSV string.
+        """Đọc tất cả chunk của *file_type* qua ``read_survey_data_file``, trả về chuỗi CSV đã ghép.
 
-        Handles the various shapes the MCP tool may return:
-          - plain str          → raw CSV text
-          - dict.csv / .content → CSV text field
-          - dict.rows (str[])  → list of CSV row strings
-          - dict.rows (list[]) → list of row arrays / dicts → rendered via csv module
+        Được ``_fetch_export`` gọi ở đường legacy (client không có ``export_csv``).
+        Lặp tối đa 2000 chunk; dừng khi ``pagination.has_more`` false hoặc
+        ``rows_remaining`` == 0 (thiếu key ``rows_remaining`` cũng tính là 0), offset
+        kế tiếp lấy từ ``pagination.next_offset`` (mặc định ``offset + limit``).
+
+        Xử lý các dạng dữ liệu MCP tool có thể trả về:
+          - str thuần           → text CSV thô (coi như đã đủ, dừng luôn)
+          - dict.csv / .content → field chứa text CSV
+          - dict.rows (str[])   → list các dòng CSV dạng chuỗi
+          - dict.rows (list[])  → list mảng / dict mỗi dòng → render bằng module csv
+            (dict: chỉ ghi header ở chunk offset 0)
+          - dạng khác           → log warning và dừng
+
+        Parameters
+        ----------
+        client : Any
+            MCP client duck-typed có method ``read_survey_data_file``.
+        job_id : int
+            ID job export trả về từ ``prepare_survey_data_file``.
+        file_type : str
+            File cần đọc: ``"data"`` hoặc ``"definition"``.
+        limit : int
+            Số dòng mỗi chunk.
+
+        Returns
+        -------
+        str
+            Toàn bộ nội dung CSV đã ghép.
         """
         MAX_CHUNKS = 2000
         parts: list[str] = []

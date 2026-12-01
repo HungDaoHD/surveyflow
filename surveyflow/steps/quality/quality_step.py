@@ -1,4 +1,10 @@
-"""Quality check step — validates show_condition and contradiction_settings."""
+"""Step kiểm tra chất lượng data — kiểm show_condition và contradiction_settings.
+
+Định nghĩa ``QualityStep``: với mỗi respondent trong rawdata, đối chiếu câu trả lời với
+điều kiện hiển thị (show_condition) và luật mâu thuẫn (contradiction_settings) trong
+metadata, rồi ghi ``quality/quality_report.json`` + ``quality/flagged_profiles.csv``.
+Logic đánh giá điều kiện nằm ở ``surveyflow.steps.quality.checker``.
+"""
 from __future__ import annotations
 
 import json
@@ -24,23 +30,68 @@ _PROFILE_ID_COL = "profile_id"
 
 
 class QualityStep(Step):
-    """Validate show_condition and contradiction_settings for every respondent.
+    """Kiểm tra show_condition và contradiction_settings cho từng respondent.
 
-    Context inputs
-    --------------
+    ``Pipeline.run`` gọi step này ngay sau ingestion khi
+    ``PipelineConfig.run_quality=True`` (CLI: ``--run-quality``). Output ghi vào
+    ``{thư mục survey}/quality/`` (không nằm trong thư mục version).
+
+    Các loại vi phạm (``type``) được ghi nhận:
+
+    - ``extraneous``: có trả lời nhưng show_condition KHÔNG thoả.
+    - ``routed_missing``: show_condition thoả nhưng không có câu trả lời.
+    - ``contradiction``: luật trong contradiction_settings bị kích hoạt.
+    - ``missing``: câu luôn hiển thị (show_condition = null), thuộc loại theo dõi
+      được (SA, MA, Matrix_SA, Matrix_MA, Matrix_NUM, ranking) và có
+      ``rawdata_columns``, nhưng không có câu trả lời.
+
+    Context inputs (key đọc)
+    ------------------------
     rawdata         : pd.DataFrame
+        Dữ liệu respondent (cột ``profile_id`` làm ID, không có thì dùng cột đầu tiên).
     metadata        : dict
-    base_output_dir : str   base survey folder (quality/ is created inside)
+        metadata.json đã parse (dùng ``questions`` và ``survey_id``).
+    base_output_dir : str
+        Thư mục survey gốc (``quality/`` được tạo bên trong). Không có thì dùng
+        ``output_dir``, cuối cùng là ``"."``.
 
-    Context outputs
-    ---------------
+    Context outputs (key ghi)
+    -------------------------
     quality_report      : dict
+        Báo cáo đầy đủ: ``survey_id``, ``total_respondents``, ``questions_checked``,
+        ``summary`` (``flagged_count``, ``missing``, ``routed_missing``,
+        ``extraneous``, ``contradiction``) và danh sách ``violations``.
     quality_dir         : str
+        Đường dẫn thư mục ``quality/``.
     quality_report_path : str
+        Đường dẫn ``quality/quality_report.json``.
     quality_csv_path    : str
+        Đường dẫn ``quality/flagged_profiles.csv`` (mỗi dòng 1 vi phạm).
     """
 
     def run(self, context: dict[str, Any]) -> dict[str, Any]:
+        """Chạy kiểm tra chất lượng, ghi báo cáo JSON + CSV và cập nhật context.
+
+        Lỗi khi đánh giá điều kiện của 1 câu chỉ được log warning (câu đó bị bỏ qua),
+        không làm dừng step.
+
+        Parameters
+        ----------
+        context : dict[str, Any]
+            Context của pipeline; đọc ``rawdata``, ``metadata``, ``base_output_dir``
+            (hoặc ``output_dir``); ghi ``quality_report``, ``quality_dir``,
+            ``quality_report_path``, ``quality_csv_path``.
+
+        Returns
+        -------
+        dict[str, Any]
+            Context đã thêm 4 key output nêu trên.
+
+        Raises
+        ------
+        KeyError
+            Khi context thiếu ``rawdata`` hoặc ``metadata``.
+        """
         df       = context["rawdata"]
         metadata = context["metadata"]
 

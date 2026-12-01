@@ -1,32 +1,59 @@
 #!/usr/bin/env python3
-"""Generate PowerPoint slides from chart_data.json — template-clone approach.
+"""Sinh slide PowerPoint (appendix) từ chart_data.json — theo cách clone template chart.
 
-Instead of building charts from scratch (which never matches the template's
-styling), this clones pre-extracted chart-style templates and only swaps in new
-data + text. Every visual property — colors, fonts, hidden value axis,
-gridlines, gap width, legend, data-label format — is inherited verbatim from the
-templates, so the output looks identical to temp.pptx.
+Thay vì dựng chart từ đầu (cách này không bao giờ khớp được style của template),
+module này clone các chart-style template đã trích xuất sẵn và chỉ thay dữ liệu +
+text mới vào. Mọi thuộc tính hiển thị — màu, font, value axis bị ẩn, gridlines,
+gap width, legend, format data-label — đều được kế thừa nguyên văn từ template,
+nên output trông giống hệt temp.pptx.
 
-The 4 chart styles live as bundled XML in surveyflow/chart_templates/ (extracted
-from temp.pptx by extract_chart_templates.py), so the generator is self-contained
-— it does NOT need temp.pptx at runtime. To restyle, edit temp.pptx in PowerPoint
-and re-run extract_chart_templates.py.
+Có 2 format output (chọn qua ``style`` của generate() / ``--format`` của CLI, hoặc
+field ``appendix_format`` của table trong chart_data.json):
 
-Chart-style roles:
-    bar      bar_clustered, horizontal   → "Total" left chart (MA)
-    col      col_clustered,  vertical    → breakdown right charts / vertical Total
-    donut    doughnut                    → "Total" left chart (SA≤5)
-    stacked  col_percentStacked          → combined breakdown right chart
+- ``"default"`` (mặc định, style công ty): dựng trên slide layout "use_dz" của
+  ``appendix_templates/default_template.pptx`` (title/footer/số trang là
+  placeholder thật), chart template ở ``chart_templates_default/{bar,donut,stacked}.xml``,
+  font Segoe UI, logo Q&Me (trái) + logo khách hàng (phải, mặc định Acecook).
+- ``"general"`` (style thuần surveyflow, chỉ dùng khi chỉ định rõ): slide trắng,
+  title/Q-label/số trang là textbox tự vẽ, chart template ở
+  ``chart_templates/{bar,col,donut,stacked}.xml``, font Arial, không logo.
 
-Usage (CLI after pip install surveyflow):
+Các chart style nằm sẵn dạng XML trong thư mục ``chart_templates/`` cạnh module
+này (trích xuất từ temp.pptx bằng extract_chart_templates.py), nên generator tự
+chứa — KHÔNG cần temp.pptx lúc chạy. Muốn đổi style: sửa temp.pptx trong
+PowerPoint rồi chạy lại extract_chart_templates.py.
+
+Vai trò từng chart style:
+    bar      bar_clustered, ngang        → chart "Total" bên trái (MA)
+    col      col_clustered, dọc          → chart breakdown bên phải / Total dạng cột dọc
+    donut    doughnut                    → chart "Total" bên trái (SA≤5)
+    stacked  col_percentStacked          → chart breakdown gộp bên phải
+
+API công khai: ``generate()`` (sinh file .pptx) và ``list_groups()`` (liệt kê mọi
+table kèm cờ ``is_appendix``). Được gọi bởi pipeline (``run_pipeline.py --appendix``)
+hoặc CLI ``surveyflow-pptx`` (hàm ``main()``).
+
+Cách dùng (CLI sau khi pip install surveyflow):
     surveyflow-pptx <chart_data.json> <output.pptx> [options]
 
 Options:
-    --templates DIR    Chart-template dir (default: bundled surveyflow/chart_templates)
-    --table N          Export ONLY this table index, ungrouped (default: every
-                        table marked "is_appendix": true, each as its own
-                        group — see _select_tables)
-    --start-page N     Starting page number (default: 1)
+    --templates DIR    Thư mục chart template (mặc định: template bundled trong
+                        package — chart_templates/ cho "general",
+                        chart_templates_default/ cho "default")
+    --list-groups      In JSON mọi table (table_index, sub_title, is_appendix)
+                        rồi thoát, không sinh .pptx (khi đó bỏ qua <output.pptx>)
+    --table N          CHỈ xuất đúng table_index này, không chia group (mặc định:
+                        mọi table có "is_appendix": true, mỗi table là 1 group —
+                        xem _select_tables). Không dùng chung với --tables
+    --tables a,b       Chỉ xuất tập con các table_index (phải đã is_appendix: true),
+                        vẫn chia group như thường. Không dùng chung với --table
+    --start-page N     Số trang bắt đầu (mặc định: 1)
+    --format F         "general" | "default" — ghi đè appendix_format cho lần chạy này
+    --default-pptx P   Ghi đè file .pptx nền của format "default"
+    --default-section-label T
+                        Ghi đè ô tag góc trên-trái của format "default"
+                        (mặc định "PHỤ LỤC"/"APPENDIX" theo field "lang")
+    --logo L           "acecook" | "none" | đường dẫn ảnh logo — chỉ cho format "default"
 """
 
 from __future__ import annotations
@@ -79,11 +106,60 @@ C_QBASE  = RGBColor(0x7F, 0x7F, 0x7F)  # (N=XX) and page number            (#7F7
 # default_template.pptx, chart_templates_default/) was renamed to match —
 # "general" is kept fully working but is no longer auto-selected.
 class _Theme:
+    """Bộ hằng số hiển thị theo từng format appendix ("general" hoặc "default").
+
+    Hai format dùng chung mọi hàm geometry/layout trong module (viết tổng quát theo
+    hộp (l, t, w, h) + tỷ lệ, không hardcode toạ độ) — chỉ khác các hằng số này:
+    font chữ, bảng màu chart, màu chữ section label / Mean-NPS. Gom vào 1 object và
+    truyền qua 1 kwarg ``theme=`` (mặc định GENERAL_THEME) nên các lời gọi cũ của
+    format "general" không cần sửa; chỉ các lời gọi của format "default" truyền
+    ``theme=DEFAULT_THEME``. Hai instance có sẵn: GENERAL_THEME, DEFAULT_THEME.
+
+    Attributes
+    ----------
+    font_name : str hoặc None
+        Font chữ; None nghĩa là các helper tự dùng mặc định "Arial".
+    chart_palette : list of str
+        Bảng màu hex cho chart nhiều series (bar/col breakdown).
+    donut_palette : list of str
+        Bảng màu hex cho từng slice donut và series của chart stacked đi kèm.
+    text_color : pptx.dml.color.RGBColor
+        Màu chữ Mean/NPS (giữa donut, trên cột stacked).
+    caption_color : pptx.dml.color.RGBColor
+        Màu chữ caption "Mean"/"NPS" bên trái hàng nhãn stacked.
+    section_font_size : int hoặc float
+        Cỡ chữ (pt) của section label ("Total", tên banner group).
+    section_color : pptx.dml.color.RGBColor
+        Màu chữ section label.
+    """
     __slots__ = ("font_name", "chart_palette", "donut_palette", "text_color",
                  "caption_color", "section_font_size", "section_color")
 
     def __init__(self, *, font_name, chart_palette, donut_palette, text_color,
                  caption_color, section_font_size, section_color):
+        """Khởi tạo theme; mọi tham số là keyword-only và bắt buộc.
+
+        Parameters
+        ----------
+        font_name : str hoặc None
+            Font chữ cho text tự vẽ; None → helper dùng "Arial".
+        chart_palette : list of str
+            Bảng màu hex (không có "#") cho chart nhiều series.
+        donut_palette : list of str
+            Bảng màu hex cho slice donut / series stacked.
+        text_color : pptx.dml.color.RGBColor
+            Màu chữ Mean/NPS.
+        caption_color : pptx.dml.color.RGBColor
+            Màu caption "Mean"/"NPS".
+        section_font_size : int hoặc float
+            Cỡ chữ (pt) section label.
+        section_color : pptx.dml.color.RGBColor
+            Màu chữ section label.
+
+        Returns
+        -------
+        None
+        """
         self.font_name = font_name
         self.chart_palette = chart_palette
         self.donut_palette = donut_palette
@@ -215,7 +291,18 @@ MA_CROSSTAB_NOTE = (
 
 
 def _bh_col_l(i: int) -> Emu:
-    """Left x-coordinate of the i-th (0-based) equal-width column in Layout C."""
+    """Toạ độ x mép trái của cột thứ i (đếm từ 0) trong Layout C (3 cột bằng nhau) của format "general".
+
+    Parameters
+    ----------
+    i : int
+        Chỉ số cột, 0 = cột Total, 1-2 = cột breakdown.
+
+    Returns
+    -------
+    pptx.util.Emu
+        BH_MARGIN_L + i * (BH_COL_W + BH_GAP).
+    """
     return Emu(int(BH_MARGIN_L) + i * (int(BH_COL_W) + int(BH_GAP)))
 
 
@@ -245,6 +332,22 @@ DEFAULT_SECTION_LABEL_EN = "APPENDIX"
 
 
 def _default_section_label(lang: str) -> str:
+    """Trả về text ô tag chương (góc trên-trái, placeholder idx 12) của format "default" theo ngôn ngữ.
+
+    Được _generate_default gọi khi không có ``default_section_label`` ghi đè.
+
+    Parameters
+    ----------
+    lang : str
+        Ngôn ngữ của chart_data.json ("vi" hoặc "en"); None/rỗng coi như "vi".
+        Không phân biệt hoa thường, bỏ khoảng trắng hai đầu.
+
+    Returns
+    -------
+    str
+        DEFAULT_SECTION_LABEL_EN ("APPENDIX") nếu lang == "en", ngược lại
+        DEFAULT_SECTION_LABEL_VI ("PHỤ LỤC").
+    """
     return DEFAULT_SECTION_LABEL_EN if (lang or "vi").strip().lower() == "en" else DEFAULT_SECTION_LABEL_VI
 
 # Layout A: donut + 100%-stacked (slide 1 in default_template.pptx)
@@ -269,7 +372,18 @@ DEFAULT_BH_CHART_H  = Emu(3403450)
 
 
 def _default_bh_col_l(i: int) -> Emu:
-    """Left x-coordinate of the i-th (0-based) equal-width column in "default" Layout C."""
+    """Toạ độ x mép trái của cột thứ i (đếm từ 0) trong Layout C (3 cột bar ngang) của format "default".
+
+    Parameters
+    ----------
+    i : int
+        Chỉ số cột, 0 = cột Total, 1-2 = cột breakdown.
+
+    Returns
+    -------
+    pptx.util.Emu
+        DEFAULT_BH_MARGIN_L + i * (DEFAULT_BH_COL_W + DEFAULT_BH_GAP).
+    """
     return Emu(int(DEFAULT_BH_MARGIN_L) + i * (int(DEFAULT_BH_COL_W) + int(DEFAULT_BH_GAP)))
 
 
@@ -349,8 +463,23 @@ DEFAULT_THEME = _Theme(
 # ── Font / text helpers ───────────────────────────────────────────────────────
 
 def _set_run_font(run, font_name: str = "Arial") -> None:
-    """Set font (latin + ea + cs) on a text run — "Arial" for the general
-    format, "Segoe UI" (DEFAULT_FONT) for "default"."""
+    """Đặt font (latin + ea + cs) cho 1 text run.
+
+    Dùng "Arial" cho format "general", "Segoe UI" (DEFAULT_FONT) cho "default". Ngoài
+    ``run.font.name`` (latin), hàm còn tạo/sửa thẻ ``<a:ea>`` và ``<a:cs>`` trong rPr
+    để chữ Đông Á / complex-script cũng dùng cùng font.
+
+    Parameters
+    ----------
+    run : pptx.text.text._Run
+        Text run cần đặt font.
+    font_name : str, mặc định "Arial"
+        Tên font.
+
+    Returns
+    -------
+    None
+    """
     run.font.name = font_name
     rPr = run._r.get_or_add_rPr()
     for tag, pf, cs_val in [(qn("a:ea"), "34", "-122"), (qn("a:cs"), "34", "-120")]:
@@ -363,6 +492,23 @@ def _set_run_font(run, font_name: str = "Arial") -> None:
 
 
 def _set_txbody_margins(tf, anchor: str = "ctr") -> None:
+    """Đưa lề text frame về 0, bật word wrap, tắt auto-size và đặt anchor dọc.
+
+    Được mọi helper tạo textbox (_add_text, _add_q_label, _add_multiline_text) gọi.
+    Tắt auto-size (MSO_AUTO_SIZE.NONE) vì mặc định add_textbox() co hộp theo text,
+    làm các nhãn ngắn bị dồn lệch khỏi vị trí đã tính.
+
+    Parameters
+    ----------
+    tf : pptx.text.text.TextFrame
+        Text frame cần chỉnh.
+    anchor : str, mặc định "ctr"
+        Giá trị thuộc tính ``anchor`` của ``<a:bodyPr>``: "t" (trên), "ctr" (giữa), "b" (dưới).
+
+    Returns
+    -------
+    None
+    """
     tf.margin_left = 0
     tf.margin_top = 0
     tf.margin_right = 0
@@ -385,6 +531,35 @@ def _add_text(slide, left, top, width, height, text, *,
               color: RGBColor | None = None,
               align=PP_ALIGN.LEFT, anchor: str = "ctr",
               font_name: str = "Arial") -> None:
+    """Thêm 1 textbox 1 dòng (1 paragraph, 1 run) vào slide.
+
+    Dùng cho title, số trang (format "general") và section label.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    left, top, width, height : pptx.util.Emu hoặc int
+        Vị trí và kích thước textbox (EMU).
+    text : str
+        Nội dung.
+    font_size : int, mặc định 12
+        Cỡ chữ (pt).
+    bold : bool, mặc định False
+        In đậm.
+    color : pptx.dml.color.RGBColor hoặc None, mặc định None
+        Màu chữ; None = giữ màu mặc định.
+    align : PP_ALIGN, mặc định PP_ALIGN.LEFT
+        Căn ngang paragraph.
+    anchor : str, mặc định "ctr"
+        Căn dọc ("t"/"ctr"/"b"), xem _set_txbody_margins.
+    font_name : str, mặc định "Arial"
+        Tên font.
+
+    Returns
+    -------
+    None
+    """
     txb = slide.shapes.add_textbox(left, top, width, height)
     tf = txb.text_frame
     _set_txbody_margins(tf, anchor)
@@ -401,7 +576,27 @@ def _add_text(slide, left, top, width, height, text, *,
 
 def _add_q_label(slide, left, top, width, height,
                  question: str, label: str, base) -> None:
-    """Q-label: bold navy 'Qxx.' + gray description + gray bold (N=xx)."""
+    """Thêm Q-label cuối slide (format "general"): "Qxx." đậm màu navy + mô tả màu xám + "(N=xx)" đậm màu xám.
+
+    Được _build_slide gọi; format "default" dùng _default_set_footer thay thế.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    left, top, width, height : pptx.util.Emu
+        Vị trí và kích thước textbox (EMU).
+    question : str
+        Mã câu hỏi (VD "Q17_R1").
+    label : str
+        Nội dung câu hỏi (đã rút gọn).
+    base : int hoặc str
+        Base của cột Total, hiện trong "(N=...)".
+
+    Returns
+    -------
+    None
+    """
     txb = slide.shapes.add_textbox(left, top, width, height)
     tf = txb.text_frame
     _set_txbody_margins(tf, anchor="t")
@@ -410,6 +605,8 @@ def _add_q_label(slide, left, top, width, height,
     para.alignment = PP_ALIGN.LEFT
 
     def _run(text, bold=False, color=C_QDESC):
+        """Thêm 1 run cỡ 10pt vào paragraph của Q-label với text, độ đậm và màu cho trước (mặc định màu C_QDESC).
+        """
         r = para.add_run()
         r.text = text
         r.font.size = Pt(10)
@@ -423,15 +620,27 @@ def _add_q_label(slide, left, top, width, height,
 
 
 def _set_slide_note(slide, text: str) -> None:
-    """Write text into the slide's speaker-notes pane ('Click to add notes').
+    """Ghi text vào khung speaker notes của slide ("Click to add notes").
 
-    No-op (rather than raising) if the notes slide has no body placeholder to
-    write into — observed on the bundled "default"-format template, whose notesMaster
-    (inherited from a Google Slides export — note the "Google Shape;NNN;p4"
-    shape names elsewhere in that template) has no "body" placeholder for
-    add_notes_slide() to clone, so notes_text_frame is None. Speaker notes
-    here are a diagnostic aid (question type / MA cross-tab caveat), not
-    part of the visible appendix, so silently skipping them is safe."""
+    Không làm gì (thay vì raise) nếu notes slide không có body placeholder để ghi —
+    đã gặp với template format "default" bundled: notesMaster của nó (kế thừa từ bản
+    export Google Slides — xem tên shape kiểu "Google Shape;NNN;p4" ở chỗ khác trong
+    template) không có placeholder "body" để add_notes_slide() clone, nên
+    notes_text_frame là None. Speaker notes ở đây chỉ là thông tin chẩn đoán (loại câu
+    hỏi / lưu ý cross-tab MA), không thuộc phần appendix hiển thị, nên bỏ qua im lặng
+    là an toàn.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    text : str
+        Nội dung notes; rỗng → không làm gì.
+
+    Returns
+    -------
+    None
+    """
     if not text:
         return
     tf = slide.notes_slide.notes_text_frame
@@ -441,12 +650,23 @@ def _set_slide_note(slide, text: str) -> None:
 
 
 def _question_type_label(q: dict) -> str:
-    """MA / SA-Ordinal / SA-Nominal, for the speaker-note type tag.
+    """Trả về nhãn loại câu hỏi MA / SA-Ordinal / SA-Nominal để ghi vào speaker note.
 
-    Driven directly by chart_data's `scale_class` (Claude-classified in
-    metadata.json, see CLAUDE.md Step 3c) — SA questions with
-    `scale_class == "Ordinal"` are SA-Ordinal, everything else (including
-    unclassified SA) is SA-Nominal."""
+    Dựa trực tiếp vào ``scale_class`` trong chart_data (Claude phân loại trong
+    metadata.json, xem CLAUDE.md Step 3c) — câu SA có ``scale_class == "Ordinal"`` là
+    SA-Ordinal, mọi câu còn lại (kể cả SA chưa phân loại) là SA-Nominal.
+
+    Parameters
+    ----------
+    q : dict
+        Entry câu hỏi trong chart_data.json (dùng ``answer_type``, ``scale_class``).
+
+    Returns
+    -------
+    str
+        "MA" nếu answer_type là "MA"/"Matrix_MA"; "SA-Ordinal" nếu scale_class là
+        "Ordinal"; ngược lại "SA-Nominal".
+    """
     answer_type = q.get("answer_type", "")
     if answer_type in ("MA", "Matrix_MA"):
         return "MA"
@@ -456,6 +676,21 @@ def _question_type_label(q: dict) -> str:
 
 
 def _add_rect(slide, left, top, width, height, fill: RGBColor) -> None:
+    """Thêm 1 hình chữ nhật tô màu đặc, không viền (dùng cho thanh footer cam của format "general").
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    left, top, width, height : pptx.util.Emu
+        Vị trí và kích thước (EMU).
+    fill : pptx.dml.color.RGBColor
+        Màu tô.
+
+    Returns
+    -------
+    None
+    """
     shape = slide.shapes.add_shape(1, left, top, width, height)
     shape.fill.solid()
     shape.fill.fore_color.rgb = fill
@@ -464,6 +699,27 @@ def _add_rect(slide, left, top, width, height, fill: RGBColor) -> None:
 
 def _add_section_label(slide, left, top, width, text: str, *,
                        height=SECTION_H, theme: "_Theme" = GENERAL_THEME) -> None:
+    """Thêm section label (VD "Total", "By age", tên banner group) căn giữa, in đậm, phía trên chart.
+
+    Cỡ chữ, màu và font lấy từ ``theme``.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    left, top, width : pptx.util.Emu
+        Vị trí và chiều rộng textbox.
+    text : str
+        Nội dung label.
+    height : pptx.util.Emu, mặc định SECTION_H
+        Chiều cao textbox (format "default" truyền Emu(219456)).
+    theme : _Theme, mặc định GENERAL_THEME
+        Theme của format đang render.
+
+    Returns
+    -------
+    None
+    """
     _add_text(slide, left, top, width, height, text,
               font_size=theme.section_font_size, bold=True,
               color=theme.section_color,
@@ -474,9 +730,23 @@ def _add_section_label(slide, left, top, width, text: str, *,
 # ── Label shortening ──────────────────────────────────────────────────────────
 
 def _shorten_label(text: str) -> str:
-    """Remove parenthetical clarifications and piping placeholders from labels, e.g.
-    'By using ATM card (Internet banking)' → 'By using ATM card'
-    'SHOW ANSWER OF Q13A : {QQ13A/792203/Selected}' → 'SHOW ANSWER OF Q13A :'"""
+    """Bỏ phần giải thích trong ngoặc đơn và placeholder piping khỏi label.
+
+    Ví dụ:
+        'By using ATM card (Internet banking)' → 'By using ATM card'
+        'SHOW ANSWER OF Q13A : {QQ13A/792203/Selected}' → 'SHOW ANSWER OF Q13A :'
+    Ngoài ra gộp khoảng trắng thừa và bỏ các ký tự khoảng trắng/":"/"-" ở cuối chuỗi.
+
+    Parameters
+    ----------
+    text : str
+        Label gốc.
+
+    Returns
+    -------
+    str
+        Label đã rút gọn.
+    """
     result = re.sub(r"\s*\([^)]*\)", "", text)
     result = re.sub(r"\{[^{}]*\}", "", result).strip()
     result = re.sub(r"\s{2,}", " ", result)
@@ -484,13 +754,26 @@ def _shorten_label(text: str) -> str:
 
 
 def _shorten_labels(items: list, label_key: str = "label") -> list:
-    """Shorten a list of choice labels via _shorten_label, but if two items
-    collapse to the same shortened text — e.g. two age-banded variants of
-    "Married, with children (youngest under 12)" / "...(youngest 12 or
-    older)" both become "Married, with children" once the parenthetical
-    (the only distinguishing part) is stripped — fall back to the original,
-    unshortened text for just those colliding items so choices stay
-    distinguishable in the chart/legend."""
+    """Rút gọn danh sách label lựa chọn bằng _shorten_label, nhưng giữ nguyên bản gốc cho các mục bị trùng sau khi rút gọn.
+
+    Nếu 2 mục cùng ra 1 chuỗi rút gọn — VD 2 biến thể theo tuổi "Married, with
+    children (youngest under 12)" / "...(youngest 12 or older)" đều thành "Married,
+    with children" khi bỏ phần ngoặc (vốn là phần duy nhất phân biệt) — thì chỉ các
+    mục va chạm đó dùng lại text gốc chưa rút gọn, để các lựa chọn vẫn phân biệt được
+    trên chart/legend.
+
+    Parameters
+    ----------
+    items : list of dict
+        Danh sách lựa chọn (mỗi phần tử có key chứa label).
+    label_key : str, mặc định "label"
+        Key chứa label trong mỗi dict.
+
+    Returns
+    -------
+    list of str
+        Label đã rút gọn, cùng thứ tự với ``items``.
+    """
     originals = [item[label_key] for item in items]
     shortened = [_shorten_label(t) for t in originals]
     counts: dict = {}
@@ -505,7 +788,21 @@ def _shorten_labels(items: list, label_key: str = "label") -> list:
 # ── Chart-template cloning ────────────────────────────────────────────────────
 
 def _style_cat_axis(chartspace, *, font_pt: int = 7) -> None:
-    """Reduce font size and enable word wrap on category axis labels. No rotation."""
+    """Giảm cỡ chữ và bật word wrap cho nhãn category axis; không xoay chữ (xoá ``rot`` nếu có).
+
+    Được _clone_chart gọi cho mọi chart; không làm gì với chart không có catAx (donut).
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart.
+    font_pt : int, mặc định 7
+        Cỡ chữ (pt); ghi vào ``sz`` theo đơn vị 1/100 pt.
+
+    Returns
+    -------
+    None
+    """
     sz_val = str(font_pt * 100)  # DrawingML unit: 1/100 of a point
 
     for catAx in chartspace.iter(qn("c:catAx")):
@@ -536,9 +833,22 @@ def _style_cat_axis(chartspace, *, font_pt: int = 7) -> None:
 
 
 def _style_legend(chartspace, *, font_pt: int = 7) -> None:
-    """Force legend text (item/choice names) to a fixed size across every
-    chart type, and force word-wrap so long entries stay fully readable
-    within PowerPoint's fixed legend area instead of getting clipped."""
+    """Ép chữ legend (tên item/lựa chọn) về cỡ cố định cho mọi loại chart, và bật word wrap.
+
+    Word wrap giúp entry dài vẫn đọc được đầy đủ trong vùng legend cố định của
+    PowerPoint thay vì bị cắt. Không làm gì nếu chart không có legend.
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart.
+    font_pt : int, mặc định 7
+        Cỡ chữ (pt).
+
+    Returns
+    -------
+    None
+    """
     sz_val = str(font_pt * 100)
 
     chart_el = chartspace.find(qn("c:chart"))
@@ -572,7 +882,17 @@ def _style_legend(chartspace, *, font_pt: int = 7) -> None:
 
 
 def _force_pct_labels(chartspace) -> None:
-    """Force every data-label number format to 0"%" (values injected as 0-100)."""
+    """Ép number format của mọi data label (``<c:dLbls>``) về ``0"%"`` (giá trị được nạp ở thang 0-100).
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart.
+
+    Returns
+    -------
+    None
+    """
     for dl in chartspace.iter(qn("c:dLbls")):
         nf = dl.find(qn("c:numFmt"))
         if nf is None:
@@ -594,9 +914,22 @@ _DLBL_AFTER_TXPR = (
 
 
 def _insert_txpr(dl_container):
-    """Create a <c:txPr> on a <c:dLbls>/<c:dLbl> element at the schema-correct
-    position (before dLblPos/showVal/etc., after idx/numFmt/spPr/any nested
-    dLbl), rather than blindly appending at the end."""
+    """Tạo ``<c:txPr>`` trên 1 phần tử ``<c:dLbls>``/``<c:dLbl>`` đúng vị trí schema.
+
+    Chèn trước dLblPos/showVal/... (xem _DLBL_AFTER_TXPR), sau idx/numFmt/spPr/các
+    dLbl lồng, thay vì append mù quáng vào cuối (vi phạm schema nếu các phần tử kia đã
+    có). Được _style_data_labels gọi khi chưa có txPr.
+
+    Parameters
+    ----------
+    dl_container : lxml.etree._Element
+        Phần tử ``<c:dLbls>`` hoặc ``<c:dLbl>``.
+
+    Returns
+    -------
+    lxml.etree._Element
+        ``<c:txPr>`` vừa tạo (đã có sẵn ``<a:bodyPr>`` và ``<a:lstStyle>``).
+    """
     insert_at = len(dl_container)
     for i, child in enumerate(dl_container):
         if etree.QName(child).text in {qn(t) for t in _DLBL_AFTER_TXPR}:
@@ -610,9 +943,22 @@ def _insert_txpr(dl_container):
 
 
 def _style_data_labels(chartspace, *, font_pt: int = 6) -> None:
-    """Force the percent value shown on every data label (donut slice, bar/
-    column end, stacked segment — series-level default AND any per-point
-    <c:dLbl> override) to a fixed font size, across every chart type."""
+    """Ép cỡ chữ cố định cho giá trị % trên mọi data label, cho mọi loại chart.
+
+    Áp dụng cho slice donut, đầu bar/cột, đoạn stacked — cả default cấp series lẫn mọi
+    override ``<c:dLbl>`` theo từng point.
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart.
+    font_pt : int, mặc định 6
+        Cỡ chữ (pt).
+
+    Returns
+    -------
+    None
+    """
     sz_val = str(font_pt * 100)
     for dl_container in list(chartspace.iter(qn("c:dLbls"))) + list(chartspace.iter(qn("c:dLbl"))):
         txPr = dl_container.find(qn("c:txPr"))
@@ -631,9 +977,21 @@ def _style_data_labels(chartspace, *, font_pt: int = 6) -> None:
 
 
 def _hide_zero_value_labels(chartspace) -> None:
-    """Delete the data label (on-chart % text / slice) for any point whose
-    value is 0, while leaving it in the category/legend cache untouched — so
-    the item still appears in the legend, just without a visible 0% slice."""
+    """Xoá data label (text % trên chart) của mọi point có giá trị 0.
+
+    Cache category/legend giữ nguyên — item vẫn hiện trong legend, chỉ không có slice/
+    nhãn 0% hiển thị. Nếu template đã có override ``<c:dLbl>`` cho idx đó thì dùng lại
+    (xoá con, thêm ``<c:delete val="1">``) thay vì thêm dLbl thứ hai trùng idx.
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart (đã replace_data).
+
+    Returns
+    -------
+    None
+    """
     chart_el = chartspace.find(qn("c:chart"))
     if chart_el is None:
         return
@@ -686,6 +1044,17 @@ def _hide_zero_value_labels(chartspace) -> None:
 
 
 def _remove_legend(chartspace) -> None:
+    """Xoá ``<c:legend>`` khỏi chart nếu có (dùng khi _clone_chart được gọi với drop_legend=True).
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart.
+
+    Returns
+    -------
+    None
+    """
     chart_el = chartspace.find(qn("c:chart"))
     if chart_el is None:
         return
@@ -695,10 +1064,24 @@ def _remove_legend(chartspace) -> None:
 
 
 def _ensure_legend(chartspace, *, pos: str = "b") -> None:
-    """Add a <c:legend> if the template doesn't have one (the "bar" template
-    has none, since it's normally used single-series for the Total chart —
-    but a multi-series breakdown bar chart needs one to tell series apart).
-    No-op if a legend already exists."""
+    """Thêm ``<c:legend>`` nếu template chưa có; không làm gì nếu đã có legend.
+
+    Template "bar" không có legend (vì bình thường chỉ dùng 1 series cho chart Total),
+    nhưng chart bar breakdown nhiều series cần legend để phân biệt series. Legend tạo
+    mới có font Arial 9pt, chèn ngay sau ``<c:plotArea>`` theo thứ tự schema CT_Chart.
+    Được _clone_chart gọi khi ``legend_n`` khác None.
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart.
+    pos : str, mặc định "b"
+        Vị trí legend (``c:legendPos``): "b", "t", "l", "r", "tr".
+
+    Returns
+    -------
+    None
+    """
     chart_el = chartspace.find(qn("c:chart"))
     if chart_el is None:
         return
@@ -725,17 +1108,26 @@ def _ensure_legend(chartspace, *, pos: str = "b") -> None:
 
 
 def _match_series_count(chartspace, n: int) -> None:
-    """Make the template's plot have exactly n <c:ser> elements before
-    replace_data() runs, by cloning/trimming the template's own series.
+    """Đưa plot của template về đúng n phần tử ``<c:ser>`` trước khi replace_data() chạy, bằng cách clone/cắt bớt series của chính template.
 
-    Root-cause fix for a PowerPoint quirk (confirmed via real PowerPoint
-    rendering): when replace_data() itself has to add/remove series because
-    the new data's series count differs from the template's fixed sample
-    count, the chart's LEGEND can render in a different order than the
-    series were added in — inconsistently, depending on the count. Matching
-    the series count ourselves beforehand means replace_data() only ever
-    updates existing series content (never adds/removes any), which renders
-    with the legend in the expected add order every time."""
+    Fix gốc cho 1 quirk của PowerPoint (đã xác nhận khi render bằng PowerPoint thật):
+    khi replace_data() tự phải thêm/bớt series vì số series của data mới khác số mẫu
+    cố định trong template, LEGEND có thể hiện sai thứ tự so với thứ tự thêm series —
+    không nhất quán, tuỳ số lượng. Tự khớp số series trước nghĩa là replace_data() chỉ
+    cập nhật nội dung series có sẵn (không bao giờ thêm/bớt), nên legend luôn đúng thứ
+    tự thêm. Sau đó đánh lại ``c:idx``/``c:order`` = 0..n-1.
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Bản copy ``<c:chartSpace>`` của template.
+    n : int
+        Số series mong muốn (= len(chart_data)); n <= 0 → không làm gì.
+
+    Returns
+    -------
+    None
+    """
     chart_el = chartspace.find(qn("c:chart"))
     if chart_el is None:
         return
@@ -766,17 +1158,24 @@ def _match_series_count(chartspace, n: int) -> None:
 
 
 def _match_point_dlbl_count(chartspace) -> None:
-    """Extend/trim a single-series chart's per-point <c:dLbl> overrides (e.g.
-    donut) to match the actual point count, cloning the last override's
-    formatting for any extra points.
+    """Kéo dài/cắt bớt các override ``<c:dLbl>`` theo từng point của chart 1 series (VD donut) cho khớp số point thật, clone định dạng của override cuối cho point dư.
 
-    Root-cause fix (confirmed via real PowerPoint rendering): the donut
-    template only ships per-point dLbl overrides for its original 5 sample
-    slices. Points beyond that (e.g. a 7-choice SA question, now that all SA
-    questions use the donut layout) have no override and fall back to the
-    series-level defaults — which rendered wrong (showed "0%" instead of the
-    real percentage) in real PowerPoint. Giving every point its own override,
-    cloned from the same template styling, fixes this for any point count."""
+    Fix gốc (đã xác nhận khi render bằng PowerPoint thật): template donut chỉ có
+    override dLbl cho 5 slice mẫu ban đầu. Các point vượt quá (VD câu SA 7 lựa chọn,
+    giờ mọi câu SA đều dùng layout donut) không có override và rơi về default cấp
+    series — vốn render sai (hiện "0%" thay vì % thật) trong PowerPoint. Cho mỗi point
+    1 override riêng, clone từ cùng style của template, sửa được cho mọi số point.
+    Không làm gì nếu chart có khác 1 series hoặc không có dLbl override.
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart (đã replace_data).
+
+    Returns
+    -------
+    None
+    """
     chart_el = chartspace.find(qn("c:chart"))
     if chart_el is None:
         return
@@ -819,7 +1218,18 @@ def _match_point_dlbl_count(chartspace) -> None:
 
 
 def _spPr_solid(hex_color: str):
-    """<c:spPr> with solid fill and no border line."""
+    """Tạo ``<c:spPr>`` tô màu đặc, không viền.
+
+    Parameters
+    ----------
+    hex_color : str
+        Mã màu hex 6 ký tự, không có "#" (VD "4472C4").
+
+    Returns
+    -------
+    lxml.etree._Element
+        Phần tử ``<c:spPr>`` mới.
+    """
     spPr = etree.Element(qn("c:spPr"))
     solidFill = etree.SubElement(spPr, qn("a:solidFill"))
     etree.SubElement(solidFill, qn("a:srgbClr")).set("val", hex_color)
@@ -828,7 +1238,19 @@ def _spPr_solid(hex_color: str):
 
 
 def _set_ser_spPr(ser, hex_color: str) -> None:
-    """Replace or insert <c:spPr> on a series element."""
+    """Thay hoặc chèn ``<c:spPr>`` (màu tô đặc) trên 1 series; chèn ngay sau ``<c:order>`` nếu có, không thì append.
+
+    Parameters
+    ----------
+    ser : lxml.etree._Element
+        Phần tử ``<c:ser>``.
+    hex_color : str
+        Mã màu hex 6 ký tự, không có "#".
+
+    Returns
+    -------
+    None
+    """
     existing = ser.find(qn("c:spPr"))
     if existing is not None:
         ser.remove(existing)
@@ -841,14 +1263,29 @@ def _set_ser_spPr(ser, hex_color: str) -> None:
 
 def _apply_palette(chartspace, palette: list, *, per_point: bool = False,
                    series_colors: list | None = None) -> None:
-    """Apply palette colors to chart series.
+    """Áp màu từ palette vào các series của chart.
 
-    per_point=False (bar/col):  single series → 1 color on the series itself.
-    per_point=True  (donut):    single series → per-slice dPt colors.
-    multi-series (any):         one color per series via spPr — uses
-                                 `series_colors[i]` if given (so callers can
-                                 keep colors consistent with a paired chart),
-                                 otherwise falls back to `palette[i % len]`.
+    - per_point=False (bar/col), 1 series → 1 màu cho cả series.
+    - per_point=True (donut), 1 series → màu riêng từng slice qua ``<c:dPt>`` (xoá dPt
+      cũ trước, màu ``palette[i % len(palette)]``).
+    - nhiều series (mọi loại) → mỗi series 1 màu qua spPr — dùng ``series_colors[i]``
+      nếu có (để caller giữ màu nhất quán với chart ghép cặp), ngược lại
+      ``palette[i % len]``.
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart.
+    palette : list of str
+        Danh sách màu hex.
+    per_point : bool, mặc định False
+        True để tô từng point (donut).
+    series_colors : list of str hoặc None, mặc định None
+        Màu chỉ định sẵn cho từng series (ưu tiên hơn palette).
+
+    Returns
+    -------
+    None
     """
     chart_el = chartspace.find(qn("c:chart"))
     if chart_el is None:
@@ -899,10 +1336,23 @@ def _apply_palette(chartspace, palette: list, *, per_point: bool = False,
 
 
 def _set_donut_layout(chartspace, *, ring_frac: float) -> None:
-    """Force explicit c:manualLayout so the ring (plot area) occupies the top
-    `ring_frac` of the chart's bounding box and the legend occupies the
-    remaining bottom band — see DONUT_RING_FRAC for rationale. Both
-    rectangles are set together (never just one), so they can't overlap."""
+    """Ép ``c:manualLayout`` tường minh để vòng donut (plot area) chiếm phần trên ``ring_frac`` của khung chart và legend chiếm dải dưới còn lại.
+
+    Xem DONUT_RING_FRAC để biết lý do. Cả 2 hình chữ nhật luôn được đặt cùng lúc
+    (không bao giờ chỉ 1), nên không thể chồng lên nhau. Legend rộng
+    DONUT_LEGEND_W_FRAC, căn giữa ngang.
+
+    Parameters
+    ----------
+    chartspace : lxml.etree._Element
+        Phần tử ``<c:chartSpace>`` của chart donut.
+    ring_frac : float
+        Tỷ lệ chiều cao (0-1) dành cho vòng donut, keyword-only.
+
+    Returns
+    -------
+    None
+    """
     chart_el = chartspace.find(qn("c:chart"))
     if chart_el is None:
         return
@@ -951,14 +1401,48 @@ def _clone_chart(slide, tmpl_chartspace, pptx_type, l, t, w, h, chart_data,
                  cat_font_pt: int = 7, legend_n: int | None = None,
                  hide_zero_labels: bool = False, series_colors: list | None = None,
                  donut_ring_frac: float | None = None):
-    """Add a chart, replace its XML with a deep copy of the template chartSpace,
-    then inject `chart_data` via replace_data() so template styling is kept.
+    """Thêm 1 chart vào slide, thay XML của nó bằng bản deep copy chartSpace của template, rồi nạp ``chart_data`` qua replace_data() để giữ style template.
 
-    Item text (category axis + legend) and data-label percent text are
-    always forced to a fixed size (7pt / 6pt) for every chart type — see
-    _style_cat_axis / _style_legend / _style_data_labels. Both are no-ops
-    when the chart has no category axis (donut) or no legend, so calling
-    them unconditionally is safe."""
+    Là hàm lõi mà mọi hàm _build_* gọi. Sau khi nạp data, hàm luôn ép text item
+    (category axis + legend) và text % của data label về cỡ cố định (7pt / 6pt) cho
+    mọi loại chart — xem _style_cat_axis / _style_legend / _style_data_labels. Các hàm
+    đó không làm gì khi chart không có category axis (donut) hoặc không có legend, nên
+    gọi vô điều kiện là an toàn.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    tmpl_chartspace : lxml.etree._Element
+        ``<c:chartSpace>`` template (từ _load_templates), được deep copy.
+    pptx_type : XL_CHART_TYPE
+        Loại chart python-pptx dùng để tạo chart part ban đầu.
+    l, t, w, h : pptx.util.Emu hoặc int
+        Vị trí và kích thước chart (EMU).
+    chart_data : pptx.chart.data.CategoryChartData
+        Dữ liệu chart (giá trị % thang 0-100).
+    drop_legend : bool, mặc định False
+        True → xoá legend của template.
+    per_point : bool, mặc định False
+        True → tô màu và dLbl theo từng point (donut).
+    palette : list of str hoặc None, mặc định None
+        Bảng màu; None → CHART_PALETTE.
+    cat_font_pt : int, mặc định 7
+        Cỡ chữ category axis.
+    legend_n : int hoặc None, mặc định None
+        Khác None → đảm bảo có legend (_ensure_legend); giá trị cụ thể không dùng.
+    hide_zero_labels : bool, mặc định False
+        True → ẩn data label của point = 0.
+    series_colors : list of str hoặc None, mặc định None
+        Màu chỉ định cho từng series (xem _apply_palette).
+    donut_ring_frac : float hoặc None, mặc định None
+        Khác None → áp _set_donut_layout với tỷ lệ này.
+
+    Returns
+    -------
+    pptx.chart.chart.Chart
+        Chart vừa tạo.
+    """
     gf = slide.shapes.add_chart(pptx_type, l, t, w, h, chart_data)
     cp = gf.chart_part
 
@@ -997,16 +1481,38 @@ def _clone_chart(slide, tmpl_chartspace, pptx_type, l, t, w, h, chart_data,
 
 
 def _v100(percents: dict, codes: list) -> list:
-    """Fractions (0-1) to percentages (0-100) for the given choice codes."""
+    """Đổi tỷ lệ (0-1) sang phần trăm (0-100, làm tròn 4 chữ số) cho các mã lựa chọn cho trước.
+
+    Parameters
+    ----------
+    percents : dict
+        Map mã lựa chọn → tỷ lệ 0-1; mã thiếu tính là 0.
+    codes : list
+        Danh sách mã lựa chọn, theo thứ tự đầu ra.
+
+    Returns
+    -------
+    list of float
+    """
     return [round(percents.get(c, 0.0) * 100.0, 4) for c in codes]
 
 
 def _mean_nps_lines(data: dict) -> list[str]:
-    """['Mean: 7.2'] / ['Mean: 7.2', 'NPS: -5.0'] for a total/breakdown-column
-    dict that carries Step 3c's `mean`/`nps` stat values — Mean and NPS are
-    always separate lines (never joined on one line), and this returns []
-    when the question has no `mean` (e.g. Nominal or MA), so it's always
-    safe to call unconditionally."""
+    """Trả về ['Mean: 7.2'] hoặc ['Mean: 7.2', 'NPS: -5.0'] để hiện giữa donut.
+
+    Dùng cho dict total/cột breakdown có mang giá trị stat ``mean``/``nps`` của Step 3c.
+    Mean và NPS luôn là 2 dòng riêng (không bao giờ nối trên 1 dòng), và trả về []
+    khi câu hỏi không có ``mean`` (VD Nominal hoặc MA), nên luôn gọi vô điều kiện được.
+
+    Parameters
+    ----------
+    data : dict
+        Dict total hoặc cột breakdown trong chart_data.json (key ``mean``, ``nps``).
+
+    Returns
+    -------
+    list of str
+    """
     mean_v = data.get("mean")
     if mean_v is None:
         return []
@@ -1018,11 +1524,21 @@ def _mean_nps_lines(data: dict) -> list[str]:
 
 
 def _mean_nps_compact(data: dict) -> list[str]:
-    """['9.24'] / ['9.24', '82.8'] — bare numbers, one per line (Mean then
-    NPS), used for the stack chart's per-column top labels. A single
-    "Mean" / "NPS" caption to the left labels the two rows once (see
-    _build_stacked), rather than repeating "Mean:"/"NPS:" prefixes on
-    every column."""
+    """Trả về ['9.24'] hoặc ['9.24', '82.8'] — chỉ số trần, mỗi số 1 dòng (Mean rồi NPS).
+
+    Dùng cho nhãn trên đầu từng cột của chart stacked. Một caption "Mean"/"NPS" duy
+    nhất bên trái gắn nhãn 2 hàng này 1 lần (xem _build_stacked), thay vì lặp tiền tố
+    "Mean:"/"NPS:" trên mọi cột. Trả về [] nếu không có ``mean``.
+
+    Parameters
+    ----------
+    data : dict
+        Dict cột breakdown (key ``mean``, ``nps``).
+
+    Returns
+    -------
+    list of str
+    """
     mean_v = data.get("mean")
     if mean_v is None:
         return []
@@ -1034,11 +1550,21 @@ def _mean_nps_compact(data: dict) -> list[str]:
 
 
 def _col_label_with_base(col: dict) -> str:
-    """Breakdown column label + its own base, e.g. 'Male (N=120)'.
+    """Nhãn cột breakdown kèm base riêng của cột, VD 'Male (N=120)'.
 
-    Mean/NPS (Step 3c Ordinal questions) is NOT appended here — it's shown
-    as a data label sitting on top of that column's stacked bar instead
-    (see _set_stack_top_labels), so the x-axis stays a plain category name."""
+    Mean/NPS (câu Ordinal Step 3c) KHÔNG được nối vào đây — nó hiện dưới dạng nhãn
+    nằm trên đầu cột stacked của cột đó (xem _add_stack_top_labels; docstring gốc ghi
+    nhầm tên ``_set_stack_top_labels``), nên trục x chỉ là tên category thuần.
+
+    Parameters
+    ----------
+    col : dict
+        Cột breakdown (key ``label``, ``base``).
+
+    Returns
+    -------
+    str
+    """
     return f"{col.get('label', '')} (N={col.get('base', 0)})"
 
 
@@ -1051,7 +1577,17 @@ _ORDINAL_META_CODES = {98, 99}
 
 
 def _code_int(choice: dict) -> int | None:
-    """Parse a single choice's code as int, or None if it isn't numeric."""
+    """Parse mã của 1 lựa chọn sang int, hoặc None nếu không phải số.
+
+    Parameters
+    ----------
+    choice : dict
+        Lựa chọn có key ``code``.
+
+    Returns
+    -------
+    int hoặc None
+    """
     try:
         return int(choice["code"])
     except (ValueError, TypeError):
@@ -1059,24 +1595,36 @@ def _code_int(choice: dict) -> int | None:
 
 
 def _sort_scale_desc(q: dict, choices: list) -> list:
-    """SA-Ordinal questions (`scale_class == "Ordinal"`, Claude-classified in
-    metadata.json — see CLAUDE.md Step 3c): sort choices highest scale point
-    to lowest. SA-Nominal questions are returned unchanged.
+    """Câu SA-Ordinal: sắp xếp lựa chọn từ điểm thang đo cao nhất đến thấp nhất; câu SA-Nominal trả về nguyên trạng.
 
-    Which code is "highest" isn't always the max code value — e.g. a
-    frequency scale coded 1=Almost every day … 7=Less than once a month has
-    code 1 at the high-intensity end. `scale_high_code` (also
-    Claude-classified, see CLAUDE.md Step 3c) names the code at the high end
-    explicitly; sort direction is derived from whether that's the min or max
-    code among the real scale choices (excluding meta codes below).
-    Defaults to "max code = high end" (descending by code) when
-    `scale_high_code` isn't set.
+    SA-Ordinal = ``scale_class == "Ordinal"`` (Claude phân loại trong metadata.json —
+    xem CLAUDE.md Step 3c).
 
-    Choices with a non-numeric code, or a meta code (_ORDINAL_META_CODES),
-    are excluded from the scale sort and always appended at the end (in
-    their original relative order) — sorting them in with the real scale
-    values would place e.g. "Others"/"No answer" at the top purely because
-    98/99 is numerically larger than the scale's real range."""
+    Mã "cao nhất" không phải lúc nào cũng là mã lớn nhất — VD thang tần suất mã hoá
+    1=Almost every day … 7=Less than once a month có mã 1 ở đầu cường độ cao.
+    ``scale_high_code`` (cũng do Claude phân loại, xem CLAUDE.md Step 3c) chỉ rõ mã ở
+    đầu cao; chiều sắp xếp suy ra từ việc mã đó là min hay max trong các mã thang đo
+    thật (đã loại meta code bên dưới). Mặc định "mã lớn nhất = đầu cao" (giảm dần theo
+    mã) khi không có ``scale_high_code``.
+
+    Lựa chọn có mã không phải số, hoặc là meta code (_ORDINAL_META_CODES = 98/99), bị
+    loại khỏi phép sắp xếp thang đo và luôn nối vào cuối (giữ thứ tự tương đối ban
+    đầu) — nếu sắp chung với giá trị thang thật thì "Others"/"No answer" sẽ lên đầu chỉ
+    vì 98/99 lớn hơn dải thang đo thật.
+
+    Parameters
+    ----------
+    q : dict
+        Entry câu hỏi (dùng ``scale_class``, ``scale_high_code``).
+    choices : list of dict
+        Danh sách lựa chọn cần sắp xếp.
+
+    Returns
+    -------
+    list of dict
+        Danh sách đã sắp xếp (hoặc ``choices`` nguyên trạng nếu không phải Ordinal
+        hoặc không có mã thang đo nào).
+    """
     if q.get("scale_class") != "Ordinal":
         return choices
 
@@ -1103,24 +1651,34 @@ def _sort_scale_desc(q: dict, choices: list) -> list:
 
 
 def _order_sa_choices(q: dict, choices: list) -> list:
-    """Order SA (donut_stacked) choices for both the donut and its paired
-    stacked breakdown chart, so the two always agree:
+    """Sắp thứ tự lựa chọn SA (donut_stacked) dùng chung cho donut và chart stacked breakdown đi kèm, để 2 chart luôn khớp nhau.
 
-    - NPS questions (`is_nps`, see CLAUDE.md Step 3c): never re-sorted —
-      chart_data_exporter already emits exactly 3 choices (Promoters,
-      Passives, Detractors) in that fixed order, keyed by synthetic codes
-      "0"/"1"/"2". Sorting by scale value here would be meaningless (and
-      actively wrong) since those aren't real scale codes.
-    - Range/bucket groups (`preserve_order` — NUM `num_quantile` or an
-      all-hidden "choices" config, see chart_data_exporter.py): also never
-      re-sorted, for the same reason as NPS — the groups already come out
-      in a meaningful order (e.g. ascending age bands "20-28"/"29-34"/...)
-      that Total-percent sorting would scramble.
-    - SA-Ordinal: sort by scale order descending (see _sort_scale_desc).
-    - SA-Nominal: sort by Total percent descending, tie-broken by ascending
-      code (stable/deterministic tie-break, rather than silently depending
-      on whatever order the choices happened to arrive in — which mattered
-      in practice for questions with several 0%/tied choices)."""
+    - Câu NPS (``is_nps``, xem CLAUDE.md Step 3c): không bao giờ sắp lại —
+      chart_data_exporter đã xuất đúng 3 lựa chọn (Promoters, Passives, Detractors)
+      theo thứ tự cố định, mã giả "0"/"1"/"2". Sắp theo giá trị thang đo ở đây là vô
+      nghĩa (và sai hẳn) vì đó không phải mã thang đo thật.
+    - Group range/bucket (``preserve_order`` — NUM ``num_quantile`` hoặc config
+      "choices" toàn hidden, xem chart_data_exporter.py): cũng không sắp lại, cùng lý
+      do như NPS — group đã ra theo thứ tự có ý nghĩa (VD dải tuổi tăng dần
+      "20-28"/"29-34"/...) mà sắp theo % Total sẽ làm xáo trộn.
+    - SA-Ordinal: sắp theo thang đo giảm dần (xem _sort_scale_desc).
+    - SA-Nominal: sắp theo % Total giảm dần, hoà thì mã tăng dần (tie-break ổn định/
+      xác định, thay vì âm thầm phụ thuộc thứ tự lựa chọn đến — điều này quan trọng
+      thực tế với câu có nhiều lựa chọn 0%/bằng nhau).
+
+    Parameters
+    ----------
+    q : dict
+        Entry câu hỏi (dùng ``is_nps``, ``preserve_order``, ``scale_class``,
+        ``total.percents``).
+    choices : list of dict
+        Danh sách lựa chọn.
+
+    Returns
+    -------
+    list of dict
+        Danh sách lựa chọn theo thứ tự hiển thị.
+    """
     if q.get("is_nps") or q.get("preserve_order"):
         return choices
     if q.get("scale_class") == "Ordinal":
@@ -1128,6 +1686,8 @@ def _order_sa_choices(q: dict, choices: list) -> list:
     total_pct = q.get("total", {}).get("percents", {})
 
     def _key(c):
+        """Khoá sắp xếp cho SA-Nominal: (-% Total, mã dạng int; mã không phải số tính là 0).
+        """
         code = _code_int(c)
         return (-total_pct.get(c["code"], 0), code if code is not None else 0)
 
@@ -1138,7 +1698,28 @@ def _order_sa_choices(q: dict, choices: list) -> list:
 
 def _build_total_bar(slide, q, tmpl, l, t, w, h, *,
                      theme: "_Theme" = GENERAL_THEME) -> None:
-    """Horizontal bar, single series, sorted ascending (largest at top). Hides 0% items."""
+    """Vẽ chart Total dạng bar ngang, 1 series, sắp tăng dần (lớn nhất ở trên); ẩn các mục 0%.
+
+    Dùng cho câu MA (bar_horizontal) ở cả 2 format, và cho bar_vertical ở format
+    "default". Clone template ``tmpl["bar"]``. Không vẽ gì nếu mọi lựa chọn đều 0%.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    q : dict
+        Entry câu hỏi (``choices``, ``total.percents``).
+    tmpl : dict
+        Map role → chartSpace template (từ _load_templates).
+    l, t, w, h : pptx.util.Emu
+        Vị trí và kích thước chart.
+    theme : _Theme, mặc định GENERAL_THEME
+        Theme (dùng ``chart_palette``).
+
+    Returns
+    -------
+    None
+    """
     choices = q["choices"]
     pcts = q.get("total", {}).get("percents", {})
     choices = [c for c in choices if pcts.get(c["code"], 0) > 0]
@@ -1157,9 +1738,26 @@ def _build_total_bar(slide, q, tmpl, l, t, w, h, *,
 
 
 def _build_total_col(slide, q, tmpl, l, t, w, h) -> None:
-    """Vertical column, single series. Hides 0% items. SA-Likert questions
-    (scale detected) sort descending by scale point; everything else keeps
-    natural order."""
+    """Vẽ chart Total dạng cột dọc, 1 series (format "general", chart_type bar_vertical); ẩn các mục 0%.
+
+    Câu SA-Likert (có thang đo) sắp giảm dần theo điểm thang (_sort_scale_desc); các
+    câu khác giữ thứ tự tự nhiên. Clone template ``tmpl["col"]``, bỏ legend.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    q : dict
+        Entry câu hỏi.
+    tmpl : dict
+        Map role → chartSpace template (phải có "col").
+    l, t, w, h : pptx.util.Emu
+        Vị trí và kích thước chart.
+
+    Returns
+    -------
+    None
+    """
     choices = q["choices"]
     pcts = q.get("total", {}).get("percents", {})
     choices = [c for c in choices if pcts.get(c["code"], 0) > 0]
@@ -1176,9 +1774,28 @@ def _build_total_col(slide, q, tmpl, l, t, w, h) -> None:
 
 
 def _build_breakdown_col(slide, q, group, tmpl, l, t, w, h) -> None:
-    """Vertical clustered columns — one series per breakdown column. Hides 0%
-    items. SA-Likert questions (scale detected) sort descending by scale
-    point, matching the Total chart; everything else keeps natural order."""
+    """Vẽ chart breakdown cột dọc clustered — mỗi cột breakdown là 1 series (format "general", bar_vertical).
+
+    Ẩn mục 0% ở mọi cột. Câu SA-Likert (có thang đo) sắp giảm dần theo điểm thang, khớp
+    với chart Total; các câu khác giữ thứ tự tự nhiên.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    q : dict
+        Entry câu hỏi.
+    group : dict
+        1 banner group trong ``q["breakdowns"]`` (key ``columns``).
+    tmpl : dict
+        Map role → chartSpace template (phải có "col").
+    l, t, w, h : pptx.util.Emu
+        Vị trí và kích thước chart.
+
+    Returns
+    -------
+    None
+    """
     choices = q["choices"]
     cols = group["columns"]
     choices = [c for c in choices
@@ -1197,10 +1814,30 @@ def _build_breakdown_col(slide, q, group, tmpl, l, t, w, h) -> None:
 
 def _build_breakdown_bar(slide, q, group, tmpl, l, t, w, h, *,
                          theme: "_Theme" = GENERAL_THEME) -> None:
-    """Horizontal clustered bars — one series per breakdown column, ordered like
-    the Total chart (largest at top). All MA bar charts hide 0% items; for
-    questions with >= MA_CROSSTAB_MIN_ITEMS choices, the MA_CROSSTAB_MIN_PCT
-    cutoff is applied on top of that."""
+    """Vẽ chart breakdown bar ngang clustered — mỗi cột breakdown là 1 series, thứ tự giống chart Total (lớn nhất ở trên).
+
+    Mọi chart bar MA đều ẩn mục 0%; với câu có >= MA_CROSSTAB_MIN_ITEMS lựa chọn, áp
+    thêm ngưỡng MA_CROSSTAB_MIN_PCT (theo % Total). Có legend khi group có >1 cột.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    q : dict
+        Entry câu hỏi.
+    group : dict
+        1 banner group (key ``columns``).
+    tmpl : dict
+        Map role → chartSpace template (dùng "bar").
+    l, t, w, h : pptx.util.Emu
+        Vị trí và kích thước chart.
+    theme : _Theme, mặc định GENERAL_THEME
+        Theme (dùng ``chart_palette``).
+
+    Returns
+    -------
+    None
+    """
     choices = q["choices"]
     cols = group["columns"]
     total_pct = q.get("total", {}).get("percents", {})
@@ -1226,11 +1863,32 @@ def _build_breakdown_bar(slide, q, group, tmpl, l, t, w, h, *,
 
 def _build_breakdown_stacked(slide, q, group, tmpl, l, t, w, h, *,
                              horizontal: bool = False) -> None:
-    """100%-stacked breakdown chart for questions with many choices (> STACKED_THRESHOLD).
-    Categories = subgroup columns (e.g. Male / Female).
-    Series     = choices (items), 0% filtered.
-    horizontal=True  → BAR_STACKED_100  (for MA bar_horizontal questions)
-    horizontal=False → COLUMN_STACKED_100
+    """Vẽ chart breakdown 100%-stacked cho câu nhiều lựa chọn (> STACKED_THRESHOLD).
+
+    Categories = các cột subgroup (VD Male / Female), kèm base.
+    Series     = các lựa chọn (item), đã lọc 0%.
+    Hiện không có lời gọi nào trong module này, và hằng STACKED_THRESHOLD không còn
+    được định nghĩa.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    q : dict
+        Entry câu hỏi.
+    group : dict
+        1 banner group (key ``columns``).
+    tmpl : dict
+        Map role → chartSpace template.
+    l, t, w, h : pptx.util.Emu
+        Vị trí và kích thước chart.
+    horizontal : bool, mặc định False
+        True → BAR_STACKED_100 (template "bar", cho câu MA bar_horizontal);
+        False → COLUMN_STACKED_100 (template "stacked").
+
+    Returns
+    -------
+    None
     """
     choices = q["choices"]
     cols = group["columns"]
@@ -1259,8 +1917,29 @@ def _add_multiline_text(slide, left, top, width, height, lines: list[str], *,
                         font_size: int = 9, bold: bool = True,
                         color: RGBColor | None = None,
                         font_name: str = "Arial") -> None:
-    """Small centered text box with each string in `lines` as its own
-    paragraph (never joined with a separator onto one line)."""
+    """Thêm textbox nhỏ căn giữa, mỗi chuỗi trong ``lines`` là 1 paragraph riêng (không nối bằng dấu phân cách trên 1 dòng).
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    left, top, width, height : pptx.util.Emu
+        Vị trí và kích thước textbox.
+    lines : list of str
+        Các dòng text.
+    font_size : int, mặc định 9
+        Cỡ chữ (pt).
+    bold : bool, mặc định True
+        In đậm.
+    color : pptx.dml.color.RGBColor hoặc None, mặc định None
+        Màu chữ; None = giữ mặc định.
+    font_name : str, mặc định "Arial"
+        Tên font.
+
+    Returns
+    -------
+    None
+    """
     txb = slide.shapes.add_textbox(left, top, width, height)
     tf = txb.text_frame
     _set_txbody_margins(tf, anchor="ctr")
@@ -1278,11 +1957,28 @@ def _add_multiline_text(slide, left, top, width, height, lines: list[str], *,
 
 def _add_donut_center_text(slide, l, t, w, h, lines: list[str], *,
                            theme: "_Theme" = GENERAL_THEME) -> None:
-    """Small Mean/NPS text box sitting inside the donut's hole (holeSize=55%
-    of radius, see donut.xml). The ring's plot area is manually pinned to
-    the top DONUT_RING_FRAC of the chart box (see _set_donut_layout), so
-    its vertical center is exactly DONUT_CENTER_Y_FRAC — no longer a
-    render-and-check heuristic."""
+    """Thêm textbox Mean/NPS nhỏ nằm trong lỗ donut (holeSize=55% bán kính, xem donut.xml).
+
+    Plot area của vòng donut được ghim thủ công vào phần trên DONUT_RING_FRAC của
+    khung chart (xem _set_donut_layout), nên tâm dọc của nó đúng bằng
+    DONUT_CENTER_Y_FRAC — không còn là heuristic render-rồi-kiểm-tra. Hộp rộng 2/5 và
+    cao 1/6 khung chart, căn giữa ngang.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    l, t, w, h : pptx.util.Emu
+        Khung của chart donut (không phải của textbox).
+    lines : list of str
+        Các dòng text (từ _mean_nps_lines).
+    theme : _Theme, mặc định GENERAL_THEME
+        Theme (dùng ``text_color``, ``font_name``).
+
+    Returns
+    -------
+    None
+    """
     box_w = Emu(int(w) * 2 // 5)
     box_h = Emu(int(h) // 6)
     box_l = Emu(int(l) + (int(w) - int(box_w)) // 2)
@@ -1294,10 +1990,30 @@ def _add_donut_center_text(slide, l, t, w, h, lines: list[str], *,
 
 def _build_donut(slide, q, tmpl, l, t, w, h, *,
                  theme: "_Theme" = GENERAL_THEME) -> None:
-    """Donut chart for SA≤5. Every choice (incl. 0%) stays in the legend, but
-    0%-value slices/labels are hidden on the chart itself. Order: scale
-    questions descending by scale point, non-scale by Total percent
-    descending (see _order_sa_choices)."""
+    """Vẽ chart donut Total cho câu SA (chart_type donut_stacked).
+
+    Mọi lựa chọn (kể cả 0%) đều nằm trong legend, nhưng slice/nhãn 0% bị ẩn trên chart.
+    Thứ tự: câu có thang đo giảm dần theo điểm thang, câu không thang đo theo % Total
+    giảm dần (xem _order_sa_choices). Nếu total có ``mean`` thì thêm Mean/NPS giữa lỗ
+    donut (_add_donut_center_text).
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    q : dict
+        Entry câu hỏi.
+    tmpl : dict
+        Map role → chartSpace template (dùng "donut").
+    l, t, w, h : pptx.util.Emu
+        Vị trí và kích thước chart.
+    theme : _Theme, mặc định GENERAL_THEME
+        Theme (dùng ``donut_palette``, màu/font chữ Mean).
+
+    Returns
+    -------
+    None
+    """
     choices = q["choices"]
     pcts = q.get("total", {}).get("percents", {})
     if not choices:
@@ -1318,19 +2034,35 @@ def _build_donut(slide, q, tmpl, l, t, w, h, *,
 
 def _add_stack_top_labels(slide, l, t, w, band_h, lines_per_col: list[list[str]], *,
                           theme: "_Theme" = GENERAL_THEME) -> None:
-    """A small 2-line ("7.2" / "-5.0") Mean/NPS textbox per column, each one
-    centered on that column's own horizontal slot (w / n, matching how
-    PowerPoint centers a category's bar within its own equal-width slot —
-    same assumption category axes use by default), inside the reserved top
-    band (l, t, w, band_h). The caller has already shrunk the actual chart
-    to start below this band, so there's no dependency on estimating where
-    the real chart's plot area happens to render; the two literally cannot
-    overlap.
+    """Thêm 1 textbox Mean/NPS 2 dòng ("7.2" / "-5.0") nhỏ cho mỗi cột của chart stacked, nằm trong dải trên được dành riêng.
 
-    A single 2-line "Mean" / "NPS" caption is added once, to the left of
-    the first column (in the gap before the chart's own left edge), lined
-    up row-for-row with the per-column values — rather than repeating
-    "Mean:"/"NPS:" labels on every column."""
+    Mỗi textbox căn giữa theo ô ngang riêng của cột đó (w / n, khớp cách PowerPoint
+    căn bar của 1 category trong ô bằng nhau của nó — cùng giả định category axis dùng
+    mặc định), bên trong dải (l, t, w, band_h). Caller đã thu nhỏ chart thật để bắt
+    đầu bên dưới dải này, nên không phụ thuộc việc ước lượng plot area thật render ở
+    đâu; 2 phần không thể chồng nhau.
+
+    Một caption 2 dòng "Mean" / "NPS" duy nhất được thêm 1 lần, bên trái cột đầu tiên
+    (trong khoảng trống trước mép trái chart), thẳng hàng với giá trị từng cột — thay vì
+    lặp nhãn "Mean:"/"NPS:" trên mọi cột. Chỉ ghi "NPS" nếu ít nhất 1 cột có giá trị nps.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    l, t, w : pptx.util.Emu
+        Vị trí trái, trên và chiều rộng dải (= chiều rộng chart).
+    band_h : int
+        Chiều cao dải nhãn (EMU).
+    lines_per_col : list of list of str
+        Mỗi phần tử là các dòng của 1 cột (từ _mean_nps_compact); [] = bỏ qua cột đó.
+    theme : _Theme, mặc định GENERAL_THEME
+        Theme (dùng ``text_color``, ``caption_color``, ``font_name``).
+
+    Returns
+    -------
+    None
+    """
     n = len(lines_per_col)
     if n == 0:
         return
@@ -1360,22 +2092,43 @@ def _add_stack_top_labels(slide, l, t, w, band_h, lines_per_col: list[list[str]]
 
 def _build_stacked(slide, q, breakdowns, tmpl, l, t, w, h, *,
                    theme: "_Theme" = GENERAL_THEME) -> None:
-    """100%-stacked columns — series per choice, using the same donut_palette
-    colors per choice so the two charts agree. Shows every choice (incl.
-    those that are 0% everywhere) so the legend always matches the donut's
-    full list — donut's post-sort order (_order_sa_choices) is the source of
-    truth for both the stack's item order (within a column) and its legend
-    order.
+    """Vẽ chart 100%-stacked cột dọc gộp mọi banner group — mỗi lựa chọn là 1 series, dùng cùng màu ``donut_palette`` theo lựa chọn để 2 chart khớp nhau.
 
-    Series are always added in the same order as the donut's sorted choices
-    (SA-Nominal / SA-Ordinal / Matrix-SA alike) — no reversal. PowerPoint's
-    legend for THIS chart can render in reverse of series-add order when
-    labels are long enough to force a single-column legend layout (observed
-    on long-label questions like S10/A5/B6) — accepted as a known edge case
-    rather than compensated for, since a label-length-based reversal rule
-    was tried and rejected: it fixed those long-label cases but flipped the
-    order on other (shorter-label) Nominal questions that were already
-    correct without any reversal."""
+    Hiện mọi lựa chọn (kể cả lựa chọn 0% ở mọi cột) để legend luôn khớp danh sách đầy
+    đủ của donut — thứ tự sau-sắp-xếp của donut (_order_sa_choices) là nguồn chuẩn cho
+    cả thứ tự item trong cột lẫn thứ tự legend của stack.
+
+    Series luôn được thêm theo đúng thứ tự lựa chọn đã sắp của donut (SA-Nominal /
+    SA-Ordinal / Matrix-SA như nhau) — không đảo. Legend của chart NÀY trong PowerPoint
+    có thể hiện ngược thứ tự thêm series khi label đủ dài để ép legend 1 cột (đã gặp ở
+    câu label dài như S10/A5/B6) — chấp nhận là edge case đã biết thay vì bù trừ, vì 1
+    quy tắc đảo theo độ dài label đã thử và bị loại: nó sửa được các ca label dài
+    nhưng lại đảo sai thứ tự ở các câu Nominal (label ngắn hơn) vốn đã đúng khi không
+    đảo.
+
+    Nếu có cột mang ``mean``, phần trên STACK_MEAN_BAND_FRAC của khung được dành cho
+    nhãn Mean/NPS (_add_stack_top_labels) và chart bị thu nhỏ/dời xuống tương ứng.
+    Không vẽ gì nếu không có cột hoặc lựa chọn nào.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích.
+    q : dict
+        Entry câu hỏi.
+    breakdowns : list of dict
+        Các banner group (mỗi cái có ``columns``); mọi cột được gộp thành category.
+    tmpl : dict
+        Map role → chartSpace template (dùng "stacked").
+    l, t, w, h : pptx.util.Emu
+        Khung dành cho chart (kể cả dải nhãn Mean).
+    theme : _Theme, mặc định GENERAL_THEME
+        Theme (dùng ``donut_palette``).
+
+    Returns
+    -------
+    None
+    """
     choices = q["choices"]
     all_cols, xlabels = [], []
     for bd in breakdowns:
@@ -1421,6 +2174,35 @@ def _build_stacked(slide, q, breakdowns, tmpl, l, t, w, h, *,
 # ── Slide builder ─────────────────────────────────────────────────────────────
 
 def _build_slide(prs, layout, q, page_num, tmpl, *, title_suffix: str = "") -> None:
+    """Dựng 1 slide appendix format "general" cho 1 câu hỏi (slide trắng, mọi phần tử tự vẽ).
+
+    Vẽ thanh footer cam, title (cỡ chữ 30/22/18 tuỳ độ dài), rồi chart theo
+    ``chart_type``: "donut_stacked" (donut Total + stacked gộp breakdown — Layout A),
+    "bar_horizontal" (MA: Total + tối đa MAX_GROUPS_PER_SLIDE breakdown, 3 cột bằng
+    nhau — Layout C), còn lại/"bar_vertical" (cột dọc Total + mỗi group 1 chart cột
+    bên phải — Layout B). Cuối cùng thêm Q-label, speaker note (loại câu hỏi + lưu ý
+    cross-tab MA nếu có) và số trang. Được gọi qua closure ``add_slide`` trong
+    _generate_general.
+
+    Parameters
+    ----------
+    prs : pptx.presentation.Presentation
+        Presentation đích.
+    layout : pptx.slide.SlideLayout
+        Layout trắng (slide_layouts[6]).
+    q : dict
+        Entry câu hỏi trong chart_data.json (breakdowns có thể đã bị chia chunk).
+    page_num : int
+        Số trang ghi ở góc dưới phải.
+    tmpl : dict
+        Map role → chartSpace template ("bar", "col", "donut", "stacked").
+    title_suffix : str, mặc định ""
+        Hậu tố nối vào title cho slide tiếp nối, VD "(1)", "(2)".
+
+    Returns
+    -------
+    None
+    """
     slide = prs.slides.add_slide(layout)
     chart_type = q.get("chart_type", "bar_vertical")
     breakdowns = q.get("breakdowns", [])
@@ -1497,11 +2279,24 @@ def _build_slide(prs, layout, q, page_num, tmpl, *, title_suffix: str = "") -> N
 # cloned in manually per slide; see _default_find_ph / _default_new_slide.
 
 def _default_find_ph(layout_element, idx: int):
-    """Find the <p:sp> for placeholder `idx` directly in a slide layout's
-    (or slide's) own spTree — used for sldNum/footer, which python-pptx's
-    add_slide() does not auto-copy from the layout (only ph types with no
-    special `type` attribute, e.g. this format's idx 12/13/14 "body" ones, get
-    auto-instantiated)."""
+    """Tìm ``<p:sp>`` của placeholder ``idx`` trực tiếp trong spTree của slide layout (hoặc slide).
+
+    Dùng cho sldNum/footer, vốn không được add_slide() của python-pptx tự copy từ
+    layout (chỉ các ph không có thuộc tính ``type`` đặc biệt, VD các ph "body" idx
+    12/13/14 của format này, mới được tự tạo).
+
+    Parameters
+    ----------
+    layout_element : lxml.etree._Element
+        Phần tử XML gốc của layout/slide (``layout._element``).
+    idx : int
+        Chỉ số placeholder (VD 10 = số trang, 11 = footer).
+
+    Returns
+    -------
+    lxml.etree._Element hoặc None
+        ``<p:sp>`` tìm được, hoặc None nếu không có.
+    """
     spTree = layout_element.find(qn("p:cSld")).find(qn("p:spTree"))
     for sp in spTree.findall(qn("p:sp")):
         ph = sp.find(qn("p:nvSpPr") + "/" + qn("p:nvPr") + "/" + qn("p:ph"))
@@ -1511,32 +2306,61 @@ def _default_find_ph(layout_element, idx: int):
 
 
 def _default_set_first_slide_num(prs, start_page: int) -> None:
-    """This format's page number is a real auto-updating <a:fld type="slidenum">
-    field (cloned from the layout, see _default_new_slide) rather than the
-    general format's plain page-number textbox — it always reflects the
-    slide's actual position in the deck. To honor a non-default --start-page
-    the same way the general format does, set the presentation-level "first
-    slide number" (PowerPoint's Design > Slide Size > Number slides from),
-    which shifts every auto field's displayed value by the same offset."""
+    """Đặt số slide bắt đầu của presentation cho format "default" để tôn trọng ``--start-page``.
+
+    Số trang của format này là field ``<a:fld type="slidenum">`` tự cập nhật thật (clone
+    từ layout, xem _default_new_slide) chứ không phải textbox số trang thường như
+    format "general" — nó luôn phản ánh vị trí thật của slide trong deck. Để áp dụng
+    ``--start-page`` khác mặc định giống format "general", hàm đặt "first slide number"
+    cấp presentation (PowerPoint: Design > Slide Size > Number slides from), làm mọi
+    field tự động lệch cùng 1 khoảng. Không làm gì khi start_page == 1.
+
+    Parameters
+    ----------
+    prs : pptx.presentation.Presentation
+        Presentation đích.
+    start_page : int
+        Số trang của slide đầu tiên.
+
+    Returns
+    -------
+    None
+    """
     if start_page != 1:
         prs.part._element.set("firstSlideNum", str(start_page))
 
 
 def _default_new_slide(prs, layout, sldnum_sp, ftr_sp):
-    """Add a new slide from the "default"-format "use_dz" layout: idx 12/13/14
-    placeholders come for free via add_slide(); idx 14 (the big unused
-    "Area for charting" content placeholder — "default"-format slides place
-    charts manually, like the general format) is removed; idx 10 (page number) and
-    11 (footer) are cloned in from the layout's own template `<p:sp>`
-    elements (captured once by the caller — see generate()).
+    """Thêm slide mới từ layout "use_dz" của format "default".
 
-    The clones' shape ids are reassigned to values unused on this slide —
-    the layout's own template `<p:sp>` elements carry hardcoded ids (e.g.
-    sldNum id="3") that collide with whatever id add_slide() happened to
-    auto-assign to idx 12/13/14 on THIS slide (e.g. the title placeholder
-    also getting id="3") — a real duplicate-id bug that was rendering as
-    an overlapping/duplicated title textbox in PowerPoint (two shapes
-    sharing one id makes rendering behavior undefined)."""
+    Placeholder idx 12/13/14 có sẵn nhờ add_slide(); idx 14 (placeholder nội dung lớn
+    "Area for charting" không dùng — slide format "default" đặt chart thủ công giống
+    format "general") bị xoá; idx 10 (số trang) và 11 (footer) được clone từ chính các
+    ``<p:sp>`` template của layout (caller chụp 1 lần — xem _default_load_base /
+    _generate_default).
+
+    Shape id của các bản clone được gán lại giá trị chưa dùng trên slide này — các
+    ``<p:sp>`` template của layout mang id cứng (VD sldNum id="3") trùng với id mà
+    add_slide() tự gán cho idx 12/13/14 trên CHÍNH slide này (VD placeholder title cũng
+    nhận id="3") — bug trùng id có thật, từng render thành textbox title bị chồng/nhân
+    đôi trong PowerPoint (2 shape cùng id khiến hành vi render không xác định).
+
+    Parameters
+    ----------
+    prs : pptx.presentation.Presentation
+        Presentation đích.
+    layout : pptx.slide.SlideLayout
+        Layout "use_dz".
+    sldnum_sp : lxml.etree._Element hoặc None
+        ``<p:sp>`` template của placeholder số trang (idx 10); None → bỏ qua.
+    ftr_sp : lxml.etree._Element hoặc None
+        ``<p:sp>`` template của placeholder footer (idx 11); None → bỏ qua.
+
+    Returns
+    -------
+    pptx.slide.Slide
+        Slide vừa tạo.
+    """
     slide = prs.slides.add_slide(layout)
     spTree = slide.shapes._spTree
     for shp in list(slide.shapes):
@@ -1554,9 +2378,31 @@ def _default_new_slide(prs, layout, sldnum_sp, ftr_sp):
 
 
 def _default_set_footer(slide, question: str, label: str, base) -> None:
-    """Footer placeholder (idx 11): one plain gray run — "Q17_R1.  {label}
-    (N=249)" — unlike the general format's 3-color _add_q_label, matching
-    the bundled template's own single-run footer styling."""
+    """Ghi footer (placeholder idx 11) của format "default": 1 run màu xám duy nhất — "Q17_R1.  {label}  (N=249)".
+
+    Khác _add_q_label 3 màu của format "general", khớp style footer 1 run của chính
+    template bundled. Font DEFAULT_FONT, màu DEFAULT_C_GRAY.
+
+    Parameters
+    ----------
+    slide : pptx.slide.Slide
+        Slide đích (phải có placeholder idx 11, xem _default_new_slide).
+    question : str
+        Mã câu hỏi.
+    label : str
+        Nội dung câu hỏi (đã rút gọn).
+    base : int hoặc str
+        Base Total.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    KeyError
+        Nếu slide không có placeholder idx 11.
+    """
     ph = slide.placeholders[11]
     tf = ph.text_frame
     tf.text = f"{question}.  {label}  (N={base})"
@@ -1567,6 +2413,41 @@ def _default_set_footer(slide, question: str, label: str, base) -> None:
 
 def _build_slide_default(prs, layout, q, page_num, tmpl, sldnum_sp, ftr_sp,
                          section_label: str, *, title_suffix: str = "") -> None:
+    """Dựng 1 slide appendix format "default" (style công ty) cho 1 câu hỏi.
+
+    Tạo slide bằng _default_new_slide, ghi ``section_label`` vào placeholder idx 12 và
+    title vào idx 13. Chart: "donut_stacked" → donut Total + stacked gộp breakdown;
+    mọi chart_type khác (bar_horizontal của MA VÀ fallback bar_vertical của câu
+    SA-Nominal nhiều lựa chọn) → layout 3 cột bar ngang duy nhất của format này (template
+    bundled chỉ minh hoạ style bar ngang 3 cột, không có style cột dọc). Cuối cùng ghi
+    footer và speaker note. Số trang là field tự động nên ``page_num`` không được dùng
+    để vẽ. Được gọi qua closure ``add_slide`` trong _generate_default.
+
+    Parameters
+    ----------
+    prs : pptx.presentation.Presentation
+        Presentation đích.
+    layout : pptx.slide.SlideLayout
+        Layout "use_dz".
+    q : dict
+        Entry câu hỏi trong chart_data.json.
+    page_num : int
+        Số trang (không dùng trực tiếp — xem _default_set_first_slide_num).
+    tmpl : dict
+        Map role → chartSpace template ("bar", "donut", "stacked").
+    sldnum_sp : lxml.etree._Element hoặc None
+        ``<p:sp>`` template số trang (idx 10).
+    ftr_sp : lxml.etree._Element hoặc None
+        ``<p:sp>`` template footer (idx 11).
+    section_label : str
+        Text ô tag chương ("PHỤ LỤC"/"APPENDIX" hoặc giá trị ghi đè).
+    title_suffix : str, mặc định ""
+        Hậu tố title cho slide tiếp nối, VD "(1)".
+
+    Returns
+    -------
+    None
+    """
     slide = _default_new_slide(prs, layout, sldnum_sp, ftr_sp)
     theme = DEFAULT_THEME
     chart_type = q.get("chart_type", "bar_vertical")
@@ -1624,9 +2505,30 @@ def _build_slide_default(prs, layout, q, page_num, tmpl, sldnum_sp, ftr_sp,
 def _load_templates(templates_dir: str, *,
                     roles: tuple[str, ...] = ("bar", "col", "donut", "stacked"),
                     extractor_hint: str = "extract_chart_templates.py"):
-    """Load the bundled chart-style chartSpace elements from XML files —
-    4 roles (bar/col/donut/stacked) for the general format, 3
-    (bar/donut/stacked, no "col") for "default" — see `roles`."""
+    """Nạp các phần tử chartSpace chart-style bundled từ file XML.
+
+    4 role (bar/col/donut/stacked) cho format "general", 3 role (bar/donut/stacked,
+    không có "col") cho "default" — xem ``roles``. Mỗi role đọc từ ``{role}.xml``.
+
+    Parameters
+    ----------
+    templates_dir : str
+        Thư mục chứa các file XML.
+    roles : tuple of str, mặc định ("bar", "col", "donut", "stacked")
+        Các role cần nạp.
+    extractor_hint : str, mặc định "extract_chart_templates.py"
+        Tên script trích xuất, ghi vào thông báo lỗi khi thiếu file.
+
+    Returns
+    -------
+    dict
+        Map role → phần tử ``<c:chartSpace>``.
+
+    Raises
+    ------
+    RuntimeError
+        Nếu thiếu file XML của 1 role.
+    """
     base = Path(templates_dir)
     tmpl = {}
     for role in roles:
@@ -1640,28 +2542,62 @@ def _load_templates(templates_dir: str, *,
 
 
 def _general_templates_dir() -> str:
-    """Return the bundled chart_templates directory inside the installed package."""
+    """Trả về đường dẫn thư mục chart_templates bundled (format "general") trong package đã cài.
+
+    Returns
+    -------
+    str
+    """
     return str(Path(__file__).parent / "chart_templates")
 
 
 def _default_templates_dir() -> str:
-    """Return the bundled "default"-format chart_templates directory."""
+    """Trả về đường dẫn thư mục chart_templates_default bundled (format "default").
+
+    Returns
+    -------
+    str
+    """
     return str(Path(__file__).parent / "chart_templates_default")
 
 
 def _default_pptx_path() -> str:
-    """Return the bundled (slide-stripped) "default"-format base presentation
-    — see tools/extract_chart_templates_default.py's module docstring for why
-    it has no slides."""
+    """Trả về đường dẫn file .pptx nền bundled (đã xoá hết slide) của format "default".
+
+    Xem module docstring của tools/extract_chart_templates_default.py để biết vì sao
+    file này không có slide nào.
+
+    Returns
+    -------
+    str
+        Đường dẫn tới appendix_templates/default_template.pptx.
+    """
     return str(Path(__file__).parent / "appendix_templates" / "default_template.pptx")
 
 
 def _default_load_base(pptx_path: str):
-    """Open the bundled "default"-format base presentation and return
-    (prs, use_dz_layout, sldnum_sp_template, ftr_sp_template) — the last two
-    are deep-copyable <p:sp> elements for the sldNum/footer placeholders,
-    captured from the layout itself since add_slide() doesn't auto-copy
-    those two ph types (see _default_new_slide)."""
+    """Mở file .pptx nền của format "default" và trả về (prs, use_dz_layout, sldnum_sp_template, ftr_sp_template).
+
+    Hai phần tử cuối là các ``<p:sp>`` deep-copy được của placeholder sldNum/footer,
+    chụp từ chính layout vì add_slide() không tự copy 2 loại ph này (xem
+    _default_new_slide).
+
+    Parameters
+    ----------
+    pptx_path : str
+        Đường dẫn file .pptx nền (bundled hoặc ghi đè qua ``default_pptx``).
+
+    Returns
+    -------
+    tuple
+        (Presentation, SlideLayout "use_dz", ``<p:sp>`` idx 10 hoặc None,
+        ``<p:sp>`` idx 11 hoặc None).
+
+    Raises
+    ------
+    RuntimeError
+        Nếu file không có slide layout tên "use_dz".
+    """
     prs = Presentation(pptx_path)
     layout = next((l for l in prs.slide_layouts if l.name == "use_dz"), None)
     if layout is None:
@@ -1680,26 +2616,39 @@ DEFAULT_LOGO = "acecook"
 
 
 def _default_apply_customer_logo(prs, logo: str | None) -> None:
-    """Swap or remove the customer-logo picture that sits to the right of the
-    Q&Me logo on every "default"-format slide (both are baked into
-    the bundled template's slide master, so they render on every slide for
-    free — see the "CustomerLogo"/"QMeLogo" shape names set on
-    default_template.pptx). The Q&Me logo itself is never touched.
+    """Thay hoặc xoá ảnh logo khách hàng nằm bên phải logo Q&Me trên mọi slide format "default".
 
-    `logo` (case-insensitive):
-        "acecook" (default) — no-op, keep the bundled Acecook picture as-is.
-        "none"              — delete the customer-logo picture AND the
-                               vertical divider line between it and the Q&Me
-                               logo ("LogoDivider" — otherwise a stray "|"
-                               would be left dangling with nothing after it),
-                               leaving only the Q&Me logo.
-        anything else       — treated as a path to a replacement logo image;
-                               the Acecook picture is removed and the new
-                               image is inserted in the same slot, scaled
-                               (preserving its own aspect ratio) to fit
-                               inside the original picture's bounding box
-                               and centered within it. The divider line is
-                               kept — there are still two logos to separate.
+    Cả 2 logo đều nằm sẵn trong slide master của template bundled, nên tự hiện trên mọi
+    slide — xem tên shape "CustomerLogo"/"QMeLogo" đặt trong default_template.pptx.
+    Logo Q&Me không bao giờ bị động tới. Không làm gì nếu master không có shape
+    "CustomerLogo".
+
+    Giá trị ``logo`` (không phân biệt hoa thường):
+        "acecook" (mặc định) — không làm gì, giữ nguyên ảnh Acecook bundled.
+        "none"              — xoá ảnh logo khách hàng VÀ đường kẻ dọc phân cách giữa
+                               nó và logo Q&Me ("LogoDivider" — nếu không sẽ còn trơ 1
+                               dấu "|" không có gì phía sau), chỉ còn logo Q&Me.
+        giá trị khác        — coi là đường dẫn tới ảnh logo thay thế; ảnh Acecook bị
+                               xoá và ảnh mới được chèn vào đúng ô đó, scale (giữ tỷ lệ
+                               riêng của ảnh) để vừa trong khung của ảnh gốc và căn
+                               giữa trong khung. Đường kẻ phân cách được giữ — vẫn còn
+                               2 logo cần ngăn cách.
+
+    Parameters
+    ----------
+    prs : pptx.presentation.Presentation
+        Presentation format "default" (đã nạp từ _default_load_base).
+    logo : str hoặc None
+        "acecook" | "none" | đường dẫn ảnh; None/rỗng coi như DEFAULT_LOGO.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    FileNotFoundError
+        Nếu ``logo`` là đường dẫn ảnh không tồn tại.
     """
     logo = (logo or DEFAULT_LOGO).strip()
     if logo.lower() == DEFAULT_LOGO:
@@ -1740,6 +2689,17 @@ def _default_apply_customer_logo(prs, logo: str | None) -> None:
 # ── Public API ────────────────────────────────────────────────────────────────
 
 def _safe_print(msg: str) -> None:
+    """In thông báo ra console; nếu console không mã hoá được (UnicodeEncodeError, VD Windows cp1252) thì in bản ASCII thay ký tự lỗi bằng "?".
+
+    Parameters
+    ----------
+    msg : str
+        Nội dung cần in.
+
+    Returns
+    -------
+    None
+    """
     try:
         print(msg)
     except UnicodeEncodeError:
@@ -1747,42 +2707,68 @@ def _safe_print(msg: str) -> None:
 
 
 def _group_name(tbl: dict) -> str:
-    """Display/Section name for an appendix table — its own ``sub_title``
-    verbatim (no more "Appendix - " prefix-stripping: which table renders is
-    now decided purely by the explicit ``is_appendix`` field, so sub_title is
-    free-text with no naming convention attached to it). Falls back to
-    "Table {table_index}" if sub_title is empty, so a group is never
-    unlabeled."""
+    """Tên hiển thị/Section của 1 table appendix — chính ``sub_title`` của nó, nguyên văn.
+
+    Không còn cắt tiền tố "Appendix - ": table nào được render giờ chỉ do field
+    ``is_appendix`` tường minh quyết định, nên sub_title là text tự do không gắn quy
+    ước đặt tên nào. Fallback "Table {table_index}" nếu sub_title rỗng, để group không
+    bao giờ thiếu tên.
+
+    Parameters
+    ----------
+    tbl : dict
+        1 table trong ``chart_data["tables"]``.
+
+    Returns
+    -------
+    str
+    """
     st = str(tbl.get("sub_title") or "").strip()
     return st or f"Table {tbl.get('table_index', '')}"
 
 
 def _auto_match_groups(tables: list[dict]) -> list[tuple[dict, str]]:
-    """Every table whose ``is_appendix`` field is true, as
-    ``[(table, group_name), ...]`` in chart_data.json order — see
-    ``_group_name``. Does not raise; callers decide what an empty result
-    means."""
+    """Lấy mọi table có field ``is_appendix`` là true, dạng ``[(table, group_name), ...]`` theo thứ tự trong chart_data.json.
+
+    Xem ``_group_name``. Không raise; caller tự quyết định kết quả rỗng nghĩa là gì.
+
+    Parameters
+    ----------
+    tables : list of dict
+        ``chart_data["tables"]``.
+
+    Returns
+    -------
+    list of tuple(dict, str)
+    """
     return [(tbl, _group_name(tbl)) for tbl in tables if tbl.get("is_appendix")]
 
 
 def list_groups(chart_data_path: str) -> list[dict]:
-    """List EVERY table in chart_data.json — table_index, sub_title, and its
-    current ``is_appendix`` flag — regardless of whether it's marked yet.
+    """Liệt kê MỌI table trong chart_data.json — table_index, sub_title và cờ ``is_appendix`` hiện tại — bất kể đã được đánh dấu hay chưa.
 
-    Used two ways (see CLAUDE.md Workflow D):
-      1. Candidate discovery — before anything is marked, a caller (the
-         Claude skill) lists every table here to ask the user which one(s)
-         should become appendix tables, then sets ``"is_appendix": true`` on
-         the chosen table(s) directly in datatable.json (persisted — no
-         need to re-ask on later runs, same pattern as appendix_format/
-         appendix_logo).
-      2. Preview — on a later run, the ``is_appendix`` values already reflect
-         what a plain ``generate()`` call (no ``table_idx``/``table_indices``
-         override) would render, without actually generating a .pptx.
+    Dùng theo 2 cách (xem CLAUDE.md Workflow D):
+      1. Tìm ứng viên — trước khi có gì được đánh dấu, caller (Claude skill) liệt kê
+         mọi table ở đây để hỏi user table nào nên thành appendix, rồi set
+         ``"is_appendix": true`` cho table được chọn trực tiếp trong datatable.json
+         (lưu lại — không cần hỏi lại ở các lần chạy sau, cùng pattern với
+         appendix_format/appendix_logo).
+      2. Xem trước — ở các lần chạy sau, giá trị ``is_appendix`` đã phản ánh những gì
+         1 lời gọi ``generate()`` thường (không override ``table_idx``/
+         ``table_indices``) sẽ render, mà không cần thật sự sinh .pptx.
 
-    Returns ``[{"table_index", "sub_title", "is_appendix"}, ...]`` in
-    chart_data.json order (empty list only if chart_data.json has no tables
-    at all).
+    Được CLI gọi khi có ``--list-groups``.
+
+    Parameters
+    ----------
+    chart_data_path : str
+        Đường dẫn chart_data.json.
+
+    Returns
+    -------
+    list of dict
+        ``[{"table_index", "sub_title", "is_appendix"}, ...]`` theo thứ tự trong
+        chart_data.json (list rỗng chỉ khi chart_data.json không có table nào).
     """
     data = json.loads(Path(chart_data_path).read_text(encoding="utf-8"))
     return [
@@ -1797,30 +2783,46 @@ def list_groups(chart_data_path: str) -> list[dict]:
 
 def _select_tables(tables: list[dict], table_idx: int | None,
                    table_indices: list[int] | None = None) -> list[tuple[dict, str]]:
-    """Pick which chart_data.json table(s) to render into the appendix, as
-    ``[(table, group_name), ...]`` in chart_data.json order.
+    """Chọn table nào trong chart_data.json sẽ render vào appendix, dạng ``[(table, group_name), ...]`` theo thứ tự chart_data.json.
 
-    Explicit ``table_idx`` always wins (CLI ``--table N`` override) and
-    bypasses grouping entirely — returns exactly that one table with an empty
-    group name (no PowerPoint Section).
+    ``table_idx`` tường minh luôn thắng (override CLI ``--table N``) và bỏ qua hoàn toàn
+    việc chia group — trả về đúng 1 table đó với group name rỗng (không có PowerPoint
+    Section).
 
-    Otherwise, if ``table_indices`` is given (CLI ``--tables 1,3``), render
-    only those ``table_index`` values — but ONLY among the tables marked
-    ``"is_appendix": true`` (see ``list_groups``); this is how a caller runs
-    a user-picked SUBSET of groups after asking "which table(s)?" (CLAUDE.md
-    Workflow D) rather than either exactly-one (``table_idx``) or all of
-    them. Raises ValueError if any requested index isn't marked. Still
-    grouped into PowerPoint Sections the same way as the "all" case when
-    more than one is picked.
+    Nếu không, khi có ``table_indices`` (CLI ``--tables 1,3``), chỉ render các
+    ``table_index`` đó — nhưng CHỈ trong số các table đã ``"is_appendix": true`` (xem
+    ``list_groups``); đây là cách caller render 1 TẬP CON group do user chọn sau khi hỏi
+    "bảng nào?" (CLAUDE.md Workflow D), thay vì đúng-1 (``table_idx``) hoặc tất cả. Raise
+    ValueError nếu có index nào chưa được đánh dấu. Vẫn chia PowerPoint Section giống
+    trường hợp "tất cả" khi chọn nhiều hơn 1. Giữ thứ tự chart_data.json (không theo
+    thứ tự yêu cầu), bỏ trùng.
 
-    Otherwise auto-select EVERY table with ``"is_appendix": true`` — see
-    ``_auto_match_groups``. Which tables render is decided ENTIRELY by this
-    explicit field, never by ``sub_title`` naming (no more "Appendix -"/
-    "General" prefix convention). Each matched table is its own group (1
-    table = 1 group; datatable.json already carries one full table config
-    per brand/segment, see CLAUDE.md Workflow D). Raises ValueError if
-    nothing matches — appendix generation never silently renders every
-    table in the file, only the ones opted in.
+    Nếu không, tự chọn MỌI table có ``"is_appendix": true`` — xem
+    ``_auto_match_groups``. Table nào render được quyết định HOÀN TOÀN bởi field tường
+    minh này, không bao giờ theo cách đặt ``sub_title`` (không còn quy ước tiền tố
+    "Appendix -"/"General"). Mỗi table khớp là 1 group riêng (1 table = 1 group;
+    datatable.json đã có sẵn 1 config table đầy đủ cho mỗi brand/segment, xem CLAUDE.md
+    Workflow D). Raise ValueError nếu không có gì khớp — tạo appendix không bao giờ âm
+    thầm render mọi table trong file, chỉ những table đã opt-in.
+
+    Parameters
+    ----------
+    tables : list of dict
+        ``chart_data["tables"]``.
+    table_idx : int hoặc None
+        table_index cần render riêng lẻ, không group; None = không override.
+    table_indices : list of int hoặc None, mặc định None
+        Tập con table_index (phải đã is_appendix) cần render; None = tất cả đã đánh dấu.
+
+    Returns
+    -------
+    list of tuple(dict, str)
+
+    Raises
+    ------
+    ValueError
+        Không tìm thấy ``table_idx``; có index trong ``table_indices`` chưa
+        ``is_appendix``; hoặc không có table nào ``is_appendix: true``.
     """
     if table_idx is not None:
         for tbl in tables:
@@ -1869,17 +2871,28 @@ _SECTION_EXT_URI = "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"
 
 
 def _add_pptx_sections(prs, sections: list[tuple[str, int, int]]) -> None:
-    """Group slides into native PowerPoint Sections, so a multi-group
-    appendix deck can be jumped between per-group in Slide Sorter/Outline —
-    this is the ONLY grouping cue in the deck. An earlier version also
-    inserted a title-only divider slide before each group, but that cost
-    every group an extra page and was dropped by request — the Section
-    label already carries the group name without spending a slide on it.
+    """Gom slide vào các PowerPoint Section gốc, để deck appendix nhiều group có thể nhảy giữa các group trong Slide Sorter/Outline.
 
-    `sections` is ``[(name, first_slide_idx, last_slide_idx), ...]`` — 0-based,
-    inclusive, in slide-add order. Slides are only ever appended (never
-    reordered), so that index order always matches `<p:sldId>` order in the
-    presentation, which is what section membership is keyed on."""
+    Đây là dấu hiệu chia group DUY NHẤT trong deck. Bản trước còn chèn 1 slide divider
+    chỉ có title trước mỗi group, nhưng như vậy mỗi group tốn thêm 1 trang và đã bị bỏ
+    theo yêu cầu — label của Section đã mang tên group mà không tốn slide nào. Ghi vào
+    extension ``<p:extLst>/<p:ext uri=_SECTION_EXT_URI>/<p14:sectionLst>`` của
+    presentation.
+
+    Parameters
+    ----------
+    prs : pptx.presentation.Presentation
+        Presentation đã thêm đủ slide.
+    sections : list of tuple(str, int, int)
+        ``[(name, first_slide_idx, last_slide_idx), ...]`` — 0-based, bao gồm 2 đầu,
+        theo thứ tự thêm slide. Slide chỉ được append (không bao giờ sắp lại), nên thứ
+        tự index luôn khớp thứ tự ``<p:sldId>`` trong presentation — thứ mà việc gán
+        slide vào section dựa vào.
+
+    Returns
+    -------
+    None
+    """
     sld_ids = [sld_id.get("id") for sld_id in prs._element.sldIdLst]
 
     ext_lst = prs._element.find(qn("p:extLst"))
@@ -1899,16 +2912,29 @@ def _add_pptx_sections(prs, sections: list[tuple[str, int, int]]) -> None:
 
 
 def _chunk_breakdowns_by_col_count(breakdowns: list, max_cols: int) -> list[list]:
-    """Split a list of banner groups across as few slides as possible
-    (never splitting one group's own columns across two slides), with each
-    slide's total column count as EVEN as possible — rather than greedily
-    filling each slide to the brim before starting the next (which can
-    produce a lopsided e.g. 9-and-4 split), this computes the minimum
-    slide count (`ceil(total / max_cols)`) and distributes whole groups
-    across that many slides using LPT (longest-processing-time-first) bin
-    balancing: largest groups placed first, each into whichever slide
-    currently has the fewest columns — e.g. Area(4)/Gender(2)/Age(3)/HHI(4)
-    = 13 cols → 2 slides balances to 7/6 instead of greedy's 9/4."""
+    """Chia danh sách banner group ra ít slide nhất có thể (không bao giờ tách cột của 1 group sang 2 slide), với tổng số cột mỗi slide ĐỀU nhất có thể.
+
+    Thay vì lấp đầy tham lam từng slide rồi mới sang slide tiếp (có thể ra chia lệch
+    kiểu 9 và 4), hàm tính số slide tối thiểu (``ceil(total / max_cols)``) rồi phân bổ
+    nguyên group vào số slide đó bằng cân bằng bin LPT (longest-processing-time-first):
+    group lớn nhất đặt trước, mỗi group vào slide đang ít cột nhất — VD
+    Area(4)/Gender(2)/Age(3)/HHI(4) = 13 cột → 2 slide cân bằng thành 7/6 thay vì 9/4
+    của cách tham lam. Trong mỗi chunk, group giữ thứ tự gốc; các chunk sắp theo vị trí
+    group đầu tiên. Được _emit_slides gọi cho câu donut_stacked có quá nhiều cột.
+
+    Parameters
+    ----------
+    breakdowns : list of dict
+        Các banner group (mỗi cái có ``columns``).
+    max_cols : int
+        Số cột tối đa mỗi slide (STACK_MAX_COLS_PER_SLIDE).
+
+    Returns
+    -------
+    list of list of dict
+        Mỗi phần tử là danh sách group của 1 slide; ``[breakdowns]`` nếu tổng cột
+        <= max_cols.
+    """
     total = sum(len(bd.get("columns", [])) for bd in breakdowns)
     if total <= max_cols:
         return [breakdowns]
@@ -1938,58 +2964,73 @@ def generate(chart_data_path: str, output_path: str, *,
              default_pptx: str | None = None,
              default_section_label: str | None = None,
              logo: str | None = None) -> None:
-    """Generate a PowerPoint appendix from chart_data.json.
+    """Sinh file PowerPoint appendix từ chart_data.json.
 
-    Renders EVERY table marked ``"is_appendix": true`` as its own group —
-    see ``_select_tables`` for the selection/grouping rule — combined into a
-    single deck. When more
-    than one table matches, the groups are wired up as native PowerPoint
-    Sections (visible/navigable in Slide Sorter and Outline view; see
-    ``_add_pptx_sections``) — no extra divider slide is inserted, only the
-    group's own question slides. A single matching table (the common case)
-    renders exactly as before — no sections either. ``table_idx`` overrides
-    all of this and renders exactly one table, ungrouped.
+    Render MỌI table có ``"is_appendix": true`` thành group riêng — xem
+    ``_select_tables`` cho quy tắc chọn/chia group — gộp trong 1 deck duy nhất. Khi có
+    hơn 1 table khớp, các group được nối thành PowerPoint Section gốc (xem/điều hướng
+    được trong Slide Sorter và Outline view; xem ``_add_pptx_sections``) — không chèn
+    slide divider nào, chỉ có slide câu hỏi của chính group đó. 1 table khớp duy nhất
+    (trường hợp thường gặp) render y như cũ — không có section. ``table_idx`` ghi đè
+    toàn bộ cơ chế này và render đúng 1 table, không group.
 
-    Args:
-        chart_data_path: Path to chart_data.json produced by the pipeline.
-        output_path:     Where to write the .pptx file.
-        templates_dir:   Override chart template XML directory (default:
-                          bundled — chart_templates/ for "general",
-                          chart_templates_default/ for "default").
-        table_idx:       If set, export ONLY this table index (0-based),
-                          ungrouped, instead of auto-selecting/grouping by
-                          ``is_appendix``. Takes priority over ``table_indices``.
-        table_indices:   If set, render only these ``table_index`` values —
-                          each still its own group (a PowerPoint Section when
-                          more than one) — instead of every table marked
-                          ``"is_appendix": true``. Every value must already be
-                          marked (see ``list_groups``); this is how a caller
-                          renders a user-picked SUBSET of groups after asking
-                          "which table(s)?" (CLAUDE.md Workflow D) rather than
-                          exactly-one or all of them.
-        start_page:      Starting page number shown in slides (default: 1),
-                          continuous across every group.
-        style:           "default" (company-branded, the default) or
-                          "general" (surveyflow's plain style, kept as an
-                          opt-in override — never auto-selected). Applies to
-                          the WHOLE deck (a single .pptx can't mix styles) —
-                          if not given, falls back to the FIRST selected
-                          table's own ``appendix_format`` field in
-                          chart_data.json (see CLAUDE.md Workflow D), then
-                          "default". The legacy value "dzung_team" is
-                          accepted as an alias for "default" (old
-                          chart_data.json/datatable.json files).
-        default_pptx:     Override the bundled "default"-format base .pptx
-                          (default: bundled).
-        default_section_label: Override the "default" format's language-dependent
-                          section tag (default: "PHỤ LỤC"/"APPENDIX" per the
-                          chart_data.json's own "lang" field — see
-                          _default_section_label).
-        logo:             Customer logo for the "default" format only — see
-                          _default_apply_customer_logo. If not given, falls back to
-                          the FIRST selected table's own ``appendix_logo`` field in
-                          chart_data.json, then "acecook". Ignored when
-                          style == "general" (that layout has no logos).
+    Format áp dụng cho CẢ deck; nếu group khác (không phải group đầu) khai
+    ``appendix_format`` khác thì in cảnh báo "[warn]" và bỏ qua. Được pipeline
+    (``--appendix``) và CLI ``surveyflow-pptx`` (main) gọi.
+
+    Parameters
+    ----------
+    chart_data_path : str
+        Đường dẫn chart_data.json do pipeline sinh ra.
+    output_path : str
+        Nơi ghi file .pptx.
+    templates_dir : str hoặc None, mặc định None
+        Ghi đè thư mục XML chart template (mặc định: bundled — chart_templates/ cho
+        "general", chart_templates_default/ cho "default").
+    table_idx : int hoặc None, mặc định None
+        Nếu set, CHỈ xuất table index này (0-based), không group, thay vì tự chọn/
+        chia group theo ``is_appendix``. Ưu tiên hơn ``table_indices``.
+    table_indices : list of int hoặc None, mặc định None
+        Nếu set, chỉ render các ``table_index`` này — mỗi cái vẫn là 1 group riêng (1
+        PowerPoint Section khi nhiều hơn 1) — thay vì mọi table ``"is_appendix": true``.
+        Mọi giá trị phải đã được đánh dấu (xem ``list_groups``); đây là cách caller
+        render 1 TẬP CON group do user chọn sau khi hỏi "bảng nào?" (CLAUDE.md Workflow
+        D) thay vì đúng-1 hoặc tất cả.
+    start_page : int, mặc định 1
+        Số trang bắt đầu hiện trên slide, liên tục qua mọi group.
+    style : str hoặc None, mặc định None
+        "default" (style công ty, mặc định) hoặc "general" (style thuần surveyflow,
+        giữ lại như override opt-in — không bao giờ tự chọn). Áp dụng cho CẢ deck (1
+        file .pptx không thể trộn style) — nếu không truyền, fallback sang field
+        ``appendix_format`` của table được chọn ĐẦU TIÊN trong chart_data.json (xem
+        CLAUDE.md Workflow D), rồi "default". Giá trị cũ "dzung_team" được chấp nhận
+        như alias của "default" (file chart_data.json/datatable.json cũ). Không phân
+        biệt hoa thường.
+    default_pptx : str hoặc None, mặc định None
+        Ghi đè file .pptx nền của format "default" (mặc định: bundled).
+    default_section_label : str hoặc None, mặc định None
+        Ghi đè ô tag chương phụ thuộc ngôn ngữ của format "default" (mặc định:
+        "PHỤ LỤC"/"APPENDIX" theo field "lang" của chính chart_data.json — xem
+        _default_section_label).
+    logo : str hoặc None, mặc định None
+        Logo khách hàng, chỉ cho format "default" — xem
+        _default_apply_customer_logo. Nếu không truyền, fallback sang field
+        ``appendix_logo`` của table được chọn ĐẦU TIÊN trong chart_data.json, rồi
+        "acecook". Bị bỏ qua khi style == "general" (layout đó không có logo).
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        Style không hợp lệ (khác "general"/"default"/"dzung_team"), hoặc lỗi chọn
+        table từ _select_tables.
+    RuntimeError
+        Thiếu file chart template hoặc file .pptx nền không có layout "use_dz".
+    FileNotFoundError
+        ``logo`` là đường dẫn ảnh không tồn tại.
     """
     data = json.loads(Path(chart_data_path).read_text(encoding="utf-8"))
     selected = _select_tables(data.get("tables", []), table_idx, table_indices)
@@ -2029,6 +3070,32 @@ def generate(chart_data_path: str, output_path: str, *,
 
 def _generate_general(selected: list[tuple[dict, str]], output_path: str, *,
                       templates_dir: str | None, start_page: int) -> None:
+    """Sinh và lưu deck appendix theo format "general" (slide trắng 13.333" x 7.5").
+
+    Nạp 4 chart template, tạo Presentation trống, render từng group qua _emit_slides +
+    _build_slide; khi có >1 group thì in tiêu đề group và thêm PowerPoint Section. Gọi
+    từ generate().
+
+    Parameters
+    ----------
+    selected : list of tuple(dict, str)
+        Các (table, group_name) từ _select_tables.
+    output_path : str
+        Nơi ghi file .pptx.
+    templates_dir : str hoặc None
+        Thư mục chart template; None → _general_templates_dir().
+    start_page : int
+        Số trang bắt đầu.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    RuntimeError
+        Thiếu file chart template.
+    """
     tmpl = _load_templates(templates_dir or _general_templates_dir())
 
     prs = Presentation()
@@ -2037,6 +3104,8 @@ def _generate_general(selected: list[tuple[dict, str]], output_path: str, *,
     blank_layout = prs.slide_layouts[6]
 
     def add_slide(q, page, *, title_suffix=""):
+        """Closure truyền cho _emit_slides: dựng 1 slide "general" cho câu ``q`` ở trang ``page`` (kèm ``title_suffix`` nếu là slide tiếp nối).
+        """
         _build_slide(prs, blank_layout, q, page, tmpl, title_suffix=title_suffix)
 
     multi = len(selected) > 1
@@ -2063,6 +3132,43 @@ def _generate_default(selected: list[tuple[dict, str]], output_path: str, *,
                       default_pptx: str | None,
                       section_label: str | None, lang: str = "vi",
                       logo: str | None = None) -> None:
+    """Sinh và lưu deck appendix theo format "default" (style công ty, dựng trên default_template.pptx).
+
+    Nạp 3 chart template (bar/donut/stacked), mở file .pptx nền, đặt số slide bắt đầu,
+    áp logo khách hàng, xác định section label, rồi render từng group qua _emit_slides
+    + _build_slide_default; khi có >1 group thì thêm PowerPoint Section. Gọi từ
+    generate().
+
+    Parameters
+    ----------
+    selected : list of tuple(dict, str)
+        Các (table, group_name) từ _select_tables.
+    output_path : str
+        Nơi ghi file .pptx.
+    templates_dir : str hoặc None
+        Thư mục chart template; None → _default_templates_dir().
+    start_page : int
+        Số trang bắt đầu (qua firstSlideNum).
+    default_pptx : str hoặc None
+        File .pptx nền; None → _default_pptx_path().
+    section_label : str hoặc None
+        Text ô tag chương; None → _default_section_label(lang).
+    lang : str, mặc định "vi"
+        Ngôn ngữ ("vi"/"en") để chọn section label mặc định.
+    logo : str hoặc None, mặc định None
+        Logo khách hàng (xem _default_apply_customer_logo).
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    RuntimeError
+        Thiếu file chart template hoặc không có layout "use_dz".
+    FileNotFoundError
+        ``logo`` là đường dẫn ảnh không tồn tại.
+    """
     tmpl = _load_templates(templates_dir or _default_templates_dir(),
                            roles=("bar", "donut", "stacked"),
                            extractor_hint="tools/extract_chart_templates_default.py")
@@ -2072,6 +3178,8 @@ def _generate_default(selected: list[tuple[dict, str]], output_path: str, *,
     label = section_label or _default_section_label(lang)
 
     def add_slide(q, page, *, title_suffix=""):
+        """Closure truyền cho _emit_slides: dựng 1 slide "default" cho câu ``q`` ở trang ``page`` (kèm ``title_suffix`` nếu là slide tiếp nối).
+        """
         _build_slide_default(prs, layout, q, page, tmpl, sldnum_sp, ftr_sp,
                              label, title_suffix=title_suffix)
 
@@ -2095,11 +3203,32 @@ def _generate_default(selected: list[tuple[dict, str]], output_path: str, *,
 
 
 def _emit_slides(tbl: dict, add_slide, start_page: int) -> int:
-    """Shared question -> slide(s) dispatch loop (chunking rules for
-    many-column donut_stacked / many-group bar layouts) — identical for both
-    formats, since only what a single `add_slide(q, page, title_suffix=...)`
-    call actually draws differs (see _generate_general / _generate_default).
-    Returns the next unused page number."""
+    """Vòng lặp dispatch dùng chung câu hỏi → slide (kèm quy tắc chia chunk) cho cả 2 format.
+
+    Quy tắc chia chunk cho donut_stacked nhiều cột / layout bar nhiều group giống hệt
+    nhau ở 2 format, vì chỉ phần mà 1 lời gọi ``add_slide(q, page, title_suffix=...)``
+    thật sự vẽ là khác nhau (xem _generate_general / _generate_default). Cụ thể:
+    - bỏ qua câu có base Total = 0;
+    - donut_stacked: tổng cột <= STACK_MAX_COLS_PER_SLIDE → 1 slide, ngược lại chia
+      bằng _chunk_breakdowns_by_col_count (donut Total vẽ lại trên mỗi slide tiếp nối);
+    - loại khác: <= MAX_GROUPS_PER_SLIDE group → 1 slide, ngược lại chia mỗi slide tối
+      đa MAX_GROUPS_PER_SLIDE group.
+    Slide tiếp nối có title_suffix "(1)", "(2)", ... In 1 dòng log cho mỗi câu.
+
+    Parameters
+    ----------
+    tbl : dict
+        1 table trong chart_data.json (key ``questions``).
+    add_slide : callable
+        Hàm ``add_slide(q, page, *, title_suffix="")`` vẽ 1 slide.
+    start_page : int
+        Số trang của slide đầu tiên của table này.
+
+    Returns
+    -------
+    int
+        Số trang chưa dùng tiếp theo.
+    """
     page = start_page
     for q in tbl.get("questions", []):
         if q.get("total", {}).get("base", 0) == 0:
@@ -2140,6 +3269,26 @@ def _emit_slides(tbl: dict, add_slide, start_page: int) -> int:
 # ── CLI entry point ───────────────────────────────────────────────────────────
 
 def main(argv=None) -> None:
+    """Entry point CLI ``surveyflow-pptx``: parse tham số rồi gọi list_groups() hoặc generate().
+
+    Xem module docstring cho danh sách option. Với ``--list-groups`` in JSON rồi thoát;
+    ngược lại bắt buộc có ``output`` và không được dùng chung ``--table`` với
+    ``--tables`` (argparse báo lỗi và thoát với SystemExit).
+
+    Parameters
+    ----------
+    argv : list of str hoặc None, mặc định None
+        Danh sách tham số dòng lệnh; None → dùng sys.argv[1:].
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    SystemExit
+        Khi argparse báo lỗi tham số (thiếu output, --table và --tables cùng lúc...).
+    """
     ap = argparse.ArgumentParser(
         description="Generate editable PowerPoint slides from chart_data.json",
         formatter_class=argparse.RawDescriptionHelpFormatter,

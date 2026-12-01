@@ -1,7 +1,14 @@
-"""Export chart-friendly JSON from table_results.
+"""Xuất JSON dạng "sẵn sàng vẽ chart" (chart_data.json) từ table_results.
 
-Transforms the pipeline's table_results (cross-tab format) into a flat,
-chart-ready structure consumed by generate_pptx.py and other visualisation tools.
+Module này chuyển ``table_results`` của pipeline (định dạng bảng chéo — mỗi
+table item gồm ``banner_cols`` + ``blocks``) thành một cấu trúc phẳng, mỗi câu
+hỏi 1 entry kèm loại chart, danh sách choices, số liệu cột Total và các cột
+breakdown. File kết quả ``chart_data.json`` được ``generate_pptx.py`` /
+``surveyflow-pptx`` (appendix PPTX, Workflow D) và các công cụ trực quan hoá
+khác đọc.
+
+Được gọi bởi ``TableStep.render_chart_data()`` ngay sau khi tính bảng, nên
+``chart_data.json`` luôn nằm cạnh ``datatable.xlsx`` trong thư mục version.
 """
 from __future__ import annotations
 
@@ -13,11 +20,26 @@ from pathlib import Path
 # ── Chart type heuristics ─────────────────────────────────────────────────────
 
 def _detect_chart_type(answer_type: str, n_choices: int) -> str:
-    """Infer chart type from answer_type.
+    """Suy ra loại chart cho 1 câu hỏi từ ``answer_type``.
 
-    MA / Matrix_MA → horizontal bar (choices = reasons, may be many)
-    Everything else (SA, Matrix_SA, ...) → donut + stacked bar, regardless of
-    choice count — all SA questions now always use the donut/stack layout.
+    Được ``_process_stub`` gọi khi dựng entry câu hỏi trong chart_data.json.
+
+    - MA / Matrix_MA → bar ngang (choices thường là lý do, có thể rất nhiều).
+    - Mọi loại khác (SA, Matrix_SA, NUM, multiplenumber, ...) → donut + stacked
+      bar, bất kể số lượng choice — mọi câu SA giờ luôn dùng layout donut/stack.
+
+    Parameters
+    ----------
+    answer_type : str
+        Loại câu hỏi trong metadata/block (VD ``"SA"``, ``"MA"``, ``"Matrix_MA"``).
+    n_choices : int
+        Số choice của câu hỏi. Hiện KHÔNG được dùng trong logic (giữ lại cho
+        tương thích chữ ký — trước đây SA > 5 choices từng ra ``bar_vertical``).
+
+    Returns
+    -------
+    str
+        ``"bar_horizontal"`` hoặc ``"donut_stacked"``.
     """
     if answer_type in ("MA", "Matrix_MA"):
         return "bar_horizontal"
@@ -55,20 +77,36 @@ _LIKERT_HIGH = (
 
 
 def _detect_scale(choices: list) -> dict:
-    """Detect whether a set of choices (``{"code", "label"}`` dicts) is a
-    rating scale.
+    """Phát hiện 1 tập choices (các dict ``{"code", "label"}``) có phải thang đo
+    (rating scale) hay không.
 
-    Returns ``{"is_scale", "scale_type", "points"}`` where scale_type is
-    ``"likert"`` (contiguous codes with polar anchor text at the low/high end,
-    VN or EN) or ``"numeric"`` (contiguous codes, no anchor text), or ``None``.
+    Dùng **code** của đáp án (không phải text label hay vị trí trong list) làm
+    tín hiệu chính — thứ tự choice trong chart_data không đảm bảo đã sort tăng
+    dần theo giá trị thang đo, và label có thể trộn số trơn với text neo đầy đủ
+    chỉ ở 2 đầu (VD ``"3"``, ``"4"``, ``"2"``, ``"5 – Definitely will buy"``,
+    ``"1 – Definitely won't buy"``). QMe không gắn tag câu thang đo, nên đây là
+    heuristic, dùng được cho cả tiếng Việt lẫn tiếng Anh.
 
-    Uses the answer **code** (not label text or list position) as the primary
-    signal — chart_data's choice order isn't guaranteed to already be sorted
-    ascending by scale value, and labels can mix plain numbers with full
-    anchor text only at the endpoints (e.g. "3", "4", "2",
-    "5 – Definitely will buy", "1 – Definitely won't buy"). QMe does not tag
-    scale questions, so this is heuristic and language-agnostic across
-    Vietnamese and English.
+    Quy tắc: < 3 choices hoặc code không phải số nguyên → không phải thang đo;
+    code phải là dãy số nguyên liên tiếp (1–5, 0–10, 1–10...) bất kể thứ tự
+    liệt kê; > 11 điểm → luôn ``"numeric"``; còn lại → ``"likert"`` nếu label
+    code nhỏ nhất chứa 1 neo thấp (``_LIKERT_LOW``, khớp substring) VÀ label
+    code lớn nhất chứa 1 neo cao (``_LIKERT_HIGH``, khớp ở ranh giới từ), ngược
+    lại ``"numeric"``.
+
+    Lưu ý: hiện không có chỗ nào trong package gọi hàm này (scale_class giờ do
+    Claude phân loại ở Step 3b và đọc từ metadata.json).
+
+    Parameters
+    ----------
+    choices : list
+        Danh sách dict ``{"code": ..., "label": ...}`` của câu hỏi.
+
+    Returns
+    -------
+    dict
+        ``{"is_scale": bool, "scale_type": "likert" | "numeric" | None,
+        "points": int}`` — ``points`` = số choice.
     """
     n = len(choices)
     if n < 3:
@@ -100,9 +138,63 @@ def _detect_scale(choices: list) -> dict:
 
 def _process_stub(block: dict, total_idx: int | None, breakdown_groups: dict,
                    scale_by_label: dict | None = None) -> dict | None:
-    """Convert a single StubBlock dict → chart question dict.
+    """Chuyển 1 StubBlock (dạng dict từ ``to_dict()``) thành 1 entry câu hỏi
+    trong chart_data.json.
 
-    Returns None if the block has no usable choices (e.g. pure stat blocks).
+    Được ``export_chart_data`` gọi cho mỗi block ``"stub"``, mỗi sub-block của
+    ``"ranking"`` (đã ghép mã/label câu cha) và mỗi sub-block của ``"row_group"``.
+
+    Hành vi đặc biệt:
+
+    - Choices lấy từ các row ``percent`` có ``code``, giữ đúng thứ tự.
+    - Câu NPS (có row ``nps``) luôn dùng 3 group cố định (Promoters/Passives/
+      Detractors) làm choices thay cho từng code.
+    - Group range/bucket — NUM dùng ``num_quantile`` hoặc câu có ``"choices"``
+      ẩn hết code riêng lẻ, chỉ hiện group: nếu KHÔNG có row percent nào nhưng
+      CÓ row ``group`` thì dùng các group làm choices (code = chỉ số "0","1",...)
+      — nếu không, câu sẽ có 0 choice và âm thầm biến mất khỏi appendix (không
+      có slide nào). Các group này giữ nguyên thứ tự (``preserve_order``).
+    - multiplenumber: row ``percent`` là TỶ LỆ trả lời (% người nhập bất kỳ giá
+      trị cho category — không cộng thành 100%), không dùng được cho donut/
+      stack 100%. Row ``mean`` dùng công thức mẫu số chung (xem
+      table_generator.py) nên cộng lại đúng bằng tổng cố định ở cấp respondent
+      (10, 100, ...) → normalize thành tỷ lệ trên 1 và dùng làm percents, để
+      multiplenumber render donut+stack y như SA-Ordinal (tỷ trọng mỗi category
+      trong phân bổ trung bình). Đồng thời bỏ overlay "Mean: X" ở lỗ donut, vì
+      mỗi category có mean riêng — hiển thị 1 trong số đó như "mean của câu" sẽ
+      gây hiểu nhầm.
+    - ``scale_class``/``scale_high_code`` tra theo ``block["question"]`` (mã
+      ngắn, VD "C4") chứ không theo ``label`` — ``label`` là nhãn hiển thị của
+      stub, fallback sang toàn văn câu hỏi (question_i18n) khi stub không đặt
+      nhãn riêng, nên hiếm khi khớp field ``label`` ngắn của metadata.
+
+    Parameters
+    ----------
+    block : dict
+        StubBlock đã serialize: ``question``, ``label``, ``answer_type``,
+        ``rows`` (mỗi row có ``row_type``, ``code``, ``label``, ``values``,
+        ``counts``).
+    total_idx : int | None
+        Chỉ số cột Total trong ``banner_cols`` (cột có ``is_total``); None =
+        không có cột Total → ``"total"`` của câu là ``{}``.
+    breakdown_groups : dict
+        ``{group_label: [banner_col_dict, ...]}`` — các cột không phải Total,
+        nhóm theo ``group_label`` (giữ thứ tự), mỗi dict có thêm key ``_idx`` =
+        chỉ số cột gốc.
+    scale_by_label : dict | None
+        ``{MÃ_CÂU_HỎI_VIẾT_HOA: {"scale_class", "scale_high_code"}}`` dựng từ
+        metadata.json (gồm cả sub_questions của matrix). Mặc định None = không
+        có thông tin thang đo.
+
+    Returns
+    -------
+    dict | None
+        Entry câu hỏi gồm ``question``, ``label``, ``answer_type``,
+        ``chart_type``, ``scale_class``, ``scale_high_code``, ``is_nps``,
+        ``preserve_order``, ``choices``, ``total`` (``{"base", "percents",
+        "mean"?, "nps"?}``) và ``breakdowns`` (``[{"group_label", "columns":
+        [...]}]``). Trả None nếu block không có row hoặc không có choice dùng
+        được (VD block chỉ có stat).
     """
     rows: list[dict] = block.get("rows", [])
     if not rows:
@@ -159,18 +251,21 @@ def _process_stub(block: dict, total_idx: int | None, breakdown_groups: dict,
         return None
 
     def _base_at(idx: int) -> int:
+        """Base (count của row ``base``) tại cột ``idx``; 0 nếu không có row base hoặc thiếu cột."""
         if base_row is None:
             return 0
         c = base_row.get("counts", [])
         return int(c[idx]) if idx < len(c) else 0
 
     def _stat_at(row: dict | None, idx: int) -> float | None:
+        """Giá trị stat của ``row`` (VD mean/nps) tại cột ``idx``, làm tròn 2 số; None nếu ``row`` None hoặc thiếu cột."""
         if row is None:
             return None
         vals = row.get("values", [])
         return round(float(vals[idx]), 2) if idx < len(vals) else None
 
     def _percents_at(idx: int) -> dict[str, float]:
+        """``{code: tỷ lệ}`` tại cột ``idx``: mean đã normalize (multiplenumber), % group (NPS/bucket) hoặc % từng code."""
         out: dict[str, float] = {}
         if mean_rows_by_code:
             raw = {code: (r.get("values", [])[idx] if idx < len(r.get("values", [])) else 0.0)
@@ -201,7 +296,8 @@ def _process_stub(block: dict, total_idx: int | None, breakdown_groups: dict,
         (r for r in rows if r.get("row_type") == "mean"), None)
 
     def _col_data(idx: int) -> dict:
-        data = {"base": _base_at(idx), "percents": _percents_at(idx)}
+        """Dữ liệu 1 cột ``idx``: ``{"base", "percents"}`` + ``"mean"``/``"nps"`` nếu có."""
+        data ={"base": _base_at(idx), "percents": _percents_at(idx)}
         mean_v = _stat_at(mean_row, idx)
         if mean_v is not None:
             data["mean"] = mean_v
@@ -259,9 +355,23 @@ def _process_stub(block: dict, total_idx: int | None, breakdown_groups: dict,
 # expands into.
 
 def _flatten_stub_titles(stub_configs: list[dict]) -> dict[str, str]:
-    """question-code (upper) -> title, from every stub entry's own "title"
-    plus one level of row_group "items" (each item is itself a stub-like
-    config with its own "question"/"title")."""
+    """Dựng map mã câu hỏi (viết hoa) → title từ cấu hình stub của datatable.json.
+
+    Lấy field ``"title"`` của từng stub entry, cộng thêm 1 cấp ``"items"`` của
+    row_group (mỗi item cũng là 1 config dạng stub có ``"question"``/``"title"``
+    riêng). Entry không có title hoặc không có question bị bỏ qua. Được
+    ``export_chart_data`` gọi cho mỗi table item.
+
+    Parameters
+    ----------
+    stub_configs : list[dict]
+        Mảng ``"stub"`` của 1 table item (lấy từ ``table_results[i]["stub"]``).
+
+    Returns
+    -------
+    dict[str, str]
+        ``{MÃ_CÂU_HỎI: title}``.
+    """
     out: dict[str, str] = {}
     for sc in stub_configs:
         title = sc.get("title")
@@ -281,10 +391,27 @@ _RANK_SUFFIX_RE = re.compile(r"-(RANK\s*\d+|OVERALL)$")
 
 
 def _lookup_title(title_by_qcode: dict[str, str], question_code: str) -> str | None:
-    """Exact match first; else strip a trailing matrix-row suffix ("_R10") or
-    ranking sub-block suffix ("-Rank 1"/"-Overall") and retry against the
-    parent question's own code — so a title set once on a matrix/ranking stub
-    entry applies to every row/rank slide it expands into, not just one."""
+    """Tra title của 1 câu hỏi trong map, có fallback sang mã câu cha.
+
+    Khớp chính xác trước; nếu không có thì bỏ hậu tố dòng matrix ở cuối
+    (``"_R10"``) hoặc hậu tố sub-block ranking (``"-Rank 1"``/``"-Overall"``)
+    rồi thử lại với mã câu cha — nhờ vậy 1 title đặt một lần trên stub entry
+    matrix/ranking áp dụng cho MỌI slide row/rank mà câu đó sinh ra, không chỉ 1.
+
+    Parameters
+    ----------
+    title_by_qcode : dict[str, str]
+        Map ``{MÃ_CÂU_HỎI_VIẾT_HOA: title}`` (từ ``_flatten_stub_titles`` hoặc
+        ``_flatten_meta_titles``).
+    question_code : str
+        Mã câu hỏi của entry trong chart_data (VD ``"Q17_r10"``,
+        ``"Q27_2-Rank 1"``); so khớp không phân biệt hoa/thường.
+
+    Returns
+    -------
+    str | None
+        Title tìm được, hoặc None.
+    """
     q = str(question_code or "").strip().upper()
     if q in title_by_qcode:
         return title_by_qcode[q]
@@ -293,18 +420,35 @@ def _lookup_title(title_by_qcode: dict[str, str], question_code: str) -> str | N
 
 
 def _flatten_meta_titles(metadata: dict | None, lang: str) -> dict[str, str]:
-    """question-code (upper) -> title, from metadata.json's AI-summarized
-    `title_i18n` (see CLAUDE.md Step 3a) — the fallback source for "title"
-    when the stub config doesn't set one, mirroring exactly how "label"
-    already falls back to metadata's `question_i18n` in table_generator.py.
-    Matrix sub_questions carry their own `title_i18n` (parent title + row
-    label, already combined by Step 3a), so no suffix-stripping is needed
-    here — only _lookup_title's ranking-suffix fallback needs it."""
+    """Dựng map mã câu hỏi (viết hoa) → title từ ``title_i18n`` (do AI tóm tắt)
+    trong metadata.json (xem CLAUDE.md Step 3a).
+
+    Đây là nguồn fallback cho ``"title"`` khi stub config không đặt title —
+    giống hệt cách ``"label"`` fallback sang ``question_i18n`` của metadata
+    trong table_generator.py. Sub_questions của matrix có ``title_i18n`` riêng
+    (title câu cha + row label, đã ghép sẵn ở Step 3a), nên ở đây không cần bỏ
+    hậu tố — chỉ fallback hậu tố ranking của ``_lookup_title`` mới cần.
+    Ngôn ngữ chọn theo thứ tự: ``lang`` → ``"en"`` → ``"vi"``. Được
+    ``export_chart_data`` gọi 1 lần.
+
+    Parameters
+    ----------
+    metadata : dict | None
+        Nội dung metadata.json (``context["metadata"]``); None/rỗng → trả ``{}``.
+    lang : str
+        Ngôn ngữ ưu tiên khi đọc ``title_i18n`` (VD ``"vi"``, ``"en"``).
+
+    Returns
+    -------
+    dict[str, str]
+        ``{MÃ_CÂU_HỎI: title}`` cho câu cha lẫn sub_questions có title_i18n.
+    """
     out: dict[str, str] = {}
     if not metadata:
         return out
 
     def _add(label: str | None, title_i18n: dict | None) -> None:
+        """Ghi title theo ngôn ngữ ưu tiên của ``title_i18n`` vào map với key ``label`` viết hoa (bỏ qua nếu thiếu)."""
         if not label or not title_i18n:
             return
         text = title_i18n.get(lang) or title_i18n.get("en") or title_i18n.get("vi")
@@ -328,32 +472,72 @@ def export_chart_data(
     metadata: dict | None = None,
     lang: str = "vi",
 ) -> str:
-    """Transform table_results → chart_data.json, write to output_dir.
+    """Chuyển table_results → chart_data.json và ghi vào ``output_dir``.
 
-    Args:
-        table_results:  context["table_results"] from the pipeline.
-        output_dir:     Directory to write chart_data.json (created if missing).
-        survey_name:    Embedded in the JSON for reference.
-        version:        Pipeline version string (e.g. "v1").
-        metadata:       context["metadata"] — used to look up each SA question's
-                         Claude-classified `scale_class` ("Ordinal"/"Nominal",
-                         see CLAUDE.md Step 3b) by question label, and each
-                         question's AI-summarized `title_i18n` (Step 3a) as the
-                         fallback source for "title" when the stub config
-                         (datatable.json) doesn't set one — same
-                         override-then-fallback pattern "label" already uses.
-        lang:           Display language used for this run's labels (e.g. "vi"/
-                         "en") — embedded in the JSON so generate_pptx.py can
-                         pick a language-appropriate "default"-format section tag
-                         ("PHỤ LỤC" vs "APPENDIX") without a separate CLI flag,
-                         and selects which `title_i18n` language to fall back to.
+    Được ``TableStep.render_chart_data()`` gọi sau ``compute()``. Với mỗi table
+    item: xác định cột Total (``is_total``), nhóm các cột còn lại theo
+    ``group_label``, rồi chuyển từng block thành entry câu hỏi qua
+    ``_process_stub``:
 
-    Returns:
-        Absolute path of the written file.
+    - ``"stub"`` → 1 entry.
+    - ``"ranking"`` → 1 entry cho mỗi sub-block. Sub-block (theo vị trí "Rank 1",
+      "Rank 2", … hoặc 1 block phẳng "any rank") không mang mã/nội dung câu
+      ranking gốc (chỉ RankingBlock cha có: ``"question"="Q27_2"``,
+      ``"label"``=toàn văn), nên mỗi slide sẽ chỉ hiện "RANK1." / "Rank 1" mà
+      không liên kết về câu gốc. Vì vậy ghép mã + label câu cha vào từng
+      sub-block trước khi render, VD ``"Q27_2-Rank 1"`` / ``"Q27_2-Overall"``.
+      Với ``any_rank``, các row là "% xếp hạng ở BẤT KỲ vị trí nào" — mỗi item 1
+      % độc lập (không loại trừ nhau, không cộng 100%) — cùng dạng câu MA, nên
+      gán ``answer_type="MA"`` để chart/label như MA (bar), không phải donut.
+    - ``"row_group"`` → 1 entry cho mỗi sub-block.
+
+    Title của mỗi entry: title do stub đặt (datatable.json) thắng nếu có; nếu
+    không thì fallback sang ``title_i18n`` (AI tóm tắt) trong metadata.json —
+    cùng kiểu override-rồi-fallback mà ``"label"`` dùng với ``question_i18n``.
+    Entry được dựng lại (không sửa tại chỗ) để ``"title"`` nằm ngay sau
+    ``"question"`` trong JSON thay vì bị nối ở cuối.
+
+    Parameters
+    ----------
+    table_results : list[dict]
+        ``context["table_results"]`` từ pipeline (xem ``TableStep.compute``):
+        mỗi item có ``table_index``, ``title``, ``sub_title``, ``banner_cols``,
+        ``blocks``, ``stub``, ``appendix_format``, ``appendix_logo``,
+        ``is_appendix``.
+    output_dir : Path
+        Thư mục ghi chart_data.json (tự tạo nếu chưa có) — thường là thư mục
+        version, cạnh datatable.xlsx.
+    survey_name : str
+        Tên survey, nhúng vào JSON để tham chiếu. Mặc định ``""``.
+    version : str
+        Chuỗi version của pipeline (VD ``"v1"``). Mặc định ``""``.
+    metadata : dict | None
+        ``context["metadata"]`` — dùng để tra ``scale_class`` (``"Ordinal"``/
+        ``"Nominal"``, Claude phân loại ở CLAUDE.md Step 3b) và
+        ``scale_high_code`` của từng câu SA/Matrix_SA theo mã câu hỏi (gồm cả
+        sub_questions của matrix, vì block của từng row matrix được key theo mã
+        sub-question, không phải mã câu cha), và ``title_i18n`` (Step 3a) làm
+        nguồn fallback cho ``"title"`` khi stub config (datatable.json) không
+        đặt. Mặc định None.
+    lang : str
+        Ngôn ngữ hiển thị của lần chạy này (VD ``"vi"``/``"en"``) — nhúng vào
+        JSON để generate_pptx.py chọn tag section đúng ngôn ngữ cho format
+        ``"default"`` (``"PHỤ LỤC"`` hay ``"APPENDIX"``) mà không cần flag CLI
+        riêng, và chọn ngôn ngữ ``title_i18n`` để fallback. Mặc định ``"vi"``.
+
+    Returns
+    -------
+    str
+        Đường dẫn file chart_data.json đã ghi (``str(output_dir /
+        "chart_data.json")``). JSON gồm ``survey``, ``version``, ``lang``,
+        ``tables`` (mỗi table: ``table_index``, ``title``, ``sub_title``,
+        ``appendix_format``, ``appendix_logo``, ``is_appendix``,
+        ``questions``).
     """
     scale_by_label: dict[str, dict] = {}
     if metadata:
         def _add(label: str | None, sc: str | None, high_code) -> None:
+            """Ghi ``{"scale_class": sc, "scale_high_code": high_code}`` vào ``scale_by_label`` với key ``label`` viết hoa (chỉ khi có cả label và sc)."""
             if label and sc:
                 scale_by_label[label.upper()] = {
                     "scale_class": sc, "scale_high_code": high_code,
@@ -393,6 +577,7 @@ def export_chart_data(
         questions_out: list[dict] = []
 
         def _append(q: dict | None) -> None:
+            """Gắn ``"title"`` (stub trước, metadata sau) ngay sau ``"question"`` rồi thêm ``q`` vào ``questions_out``; bỏ qua nếu ``q`` rỗng/None."""
             if not q:
                 return
             # Stub-authored title (datatable.json) wins if set; otherwise fall

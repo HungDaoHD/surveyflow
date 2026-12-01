@@ -1,16 +1,23 @@
-"""Export respondent data: SPSS .sav + xlsx by code + xlsx by label.
+"""Xuất data respondent: SPSS .sav + xlsx theo code + xlsx theo label.
 
-Output (in the version folder, e.g. ``output/SURVEY/v3/``):
+Vai trò
+-------
+``Pipeline.run`` gọi ``export_data`` khi chạy với ``--export-data``. Không đọc
+file cấu hình JSON nào — mọi thông tin nhãn lấy từ metadata. ``column_info``
+còn được analysis step dùng lại để lấy nhãn cột.
 
-* ``data.sav``        — variable labels + value labels (needs ``pyreadstat``,
-                        ``pip install surveyflow[spss]``; skipped with a
-                        warning when it is not installed)
-* ``data_code.xlsx``  — sheet "Data" (codes) + sheet "Variables" (name, SPSS
-                        name, type, label, value labels)
-* ``data_label.xlsx`` — same data with codes replaced by their labels
+Output (trong thư mục version, VD ``output/SURVEY/v3/``):
 
-The data is whatever the pipeline holds in memory, so derived variables
-(``derived.json``) and coded FT (``ft_coded.csv``) are included.
+* ``data.sav``        — variable labels + value labels (cần ``pyreadstat``,
+                        ``pip install surveyflow[spss]``; thiếu thì bỏ qua
+                        kèm warning)
+* ``data_code.xlsx``  — sheet "Data" (code) + sheet "Variables" (tên cột, tên
+                        SPSS, loại, label, value labels)
+* ``data_label.xlsx`` — cùng data nhưng code được thay bằng label
+
+Data là đúng những gì pipeline đang giữ trong bộ nhớ, nên có cả biến phái
+sinh (``derived.json``) và câu FT đã code (``ft_coded.csv``). Cột nội bộ
+(``__sf_weight__``) bị bỏ. Lưu ý: file xuất ra chứa dữ liệu respondent.
 """
 from __future__ import annotations
 
@@ -29,6 +36,23 @@ _INTERNAL = {"__sf_weight__"}
 
 
 def _txt(d, lang: str, fallback: str = "") -> str:
+    """Lấy chuỗi từ nhãn ``d`` (dict i18n hoặc chuỗi).
+
+    Parameters
+    ----------
+    d : dict | str | None
+        Nhãn. Rỗng → ``fallback``; chuỗi → trả nguyên.
+    lang : str
+        Ngôn ngữ ưu tiên (``"vi"``/``"en"``); fallback ``en`` → ``vi`` → giá
+        trị không rỗng đầu tiên.
+    fallback : str, default ""
+        Giá trị trả về khi không có nhãn.
+
+    Returns
+    -------
+    str
+        Nhãn.
+    """
     if not d:
         return fallback
     if isinstance(d, str):
@@ -37,11 +61,35 @@ def _txt(d, lang: str, fallback: str = "") -> str:
 
 
 def column_info(metadata: dict, lang: str = "vi") -> "dict[str, dict]":
-    """{rawdata column: {"question", "type", "label", "values": {code: label}}}
-    for every column metadata knows about."""
+    """Dựng thông tin nhãn cho mọi cột rawdata mà metadata biết.
+
+    Kết quả: ``{cột rawdata: {"question", "type", "label", "values": {code: label}}}``.
+    Cách đặt label: SA → nội dung câu (value labels = choices); ranking →
+    "câu — Rank k" (nếu > 1 cột); MA → "câu — choice" (value label "1" =
+    choice); multiplenumber → "câu — category" (không value label);
+    Matrix_SA/NUM → "câu — row" (Matrix_SA có value labels = columns);
+    Matrix_MA → "câu — row — column"; loại khác → nội dung câu; cột "Other"
+    (``rawdata_other_columns``) → "câu — Other", type FT. Cột đã có thông tin
+    thì giữ bản đầu tiên.
+
+    Gọi bởi ``export_data`` và ``analysis_step._Data``.
+
+    Parameters
+    ----------
+    metadata : dict
+        Metadata đầy đủ (key ``"questions"``).
+    lang : str, default "vi"
+        Ngôn ngữ nhãn: ``"vi"`` hoặc ``"en"``.
+
+    Returns
+    -------
+    dict[str, dict]
+        Thông tin theo từng cột.
+    """
     info: dict[str, dict] = {}
 
     def put(col, q, atype, label, values=None):
+        """Ghi thông tin cột ``col`` (câu ``q``, loại ``atype``, ``label``, ``values``) nếu chưa có."""
         info.setdefault(col, {"question": q, "type": atype, "label": label,
                               "values": values or {}})
 
@@ -83,7 +131,22 @@ def column_info(metadata: dict, lang: str = "vi") -> "dict[str, dict]":
 
 
 def _spss_names(cols: list[str]) -> "dict[str, str]":
-    """Valid, unique SPSS variable names (letter first, ≤ 64 bytes)."""
+    """Tạo tên biến SPSS hợp lệ và không trùng cho từng cột (bắt đầu bằng chữ, ≤ 64 byte).
+
+    Ký tự không hợp lệ → ``_`` (VD "Task duration" → "Task_duration"); không
+    bắt đầu bằng chữ → thêm tiền tố ``v``; bỏ ký tự non-ASCII, cắt 60 ký tự;
+    trùng (không phân biệt hoa/thường) → thêm ``_2``, ``_3``...
+
+    Parameters
+    ----------
+    cols : list[str]
+        Tên cột gốc.
+
+    Returns
+    -------
+    dict[str, str]
+        ``{tên cột gốc: tên SPSS}``.
+    """
     out: dict[str, str] = {}
     used: set[str] = set()
     for c in cols:
@@ -101,6 +164,7 @@ def _spss_names(cols: list[str]) -> "dict[str, str]":
 
 
 def _num_key(code: str):
+    """Đổi ``code`` (chuỗi) thành số cho value label SPSS: số nguyên → int, số thực → float, không phải số → giữ nguyên."""
     try:
         f = float(code)
         return int(f) if f.is_integer() else f
@@ -110,8 +174,31 @@ def _num_key(code: str):
 
 def export_data(df: pd.DataFrame, metadata: dict, out_dir: "str | Path",
                 lang: str = "vi") -> "dict[str, str]":
-    """Write data.sav (when pyreadstat is available), data_code.xlsx and
-    data_label.xlsx into *out_dir*. Returns {kind: path}."""
+    """Ghi data.sav (khi có pyreadstat), data_code.xlsx và data_label.xlsx vào *out_dir*.
+
+    Gọi bởi ``Pipeline.run`` khi bật ``export_data``. Bản theo label: cột MA
+    / Matrix_MA → 1 = nhãn choice, 0 = rỗng; cột khác → thay code bằng nhãn
+    (không có nhãn thì giữ giá trị gốc). Bản .sav: cột text toàn số được đổi
+    sang số, còn lại thành chuỗi (trống → ""); variable label cắt 255 ký tự,
+    value label (chỉ cột số, code là số) cắt 120 ký tự.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Data cần xuất (cột ``__sf_weight__`` bị bỏ).
+    metadata : dict
+        Metadata tương ứng (để lấy nhãn qua ``column_info``).
+    out_dir : str | Path
+        Thư mục đầu ra (tạo nếu chưa có), thường là ``vX/``.
+    lang : str, default "vi"
+        Ngôn ngữ nhãn: ``"vi"`` hoặc ``"en"``.
+
+    Returns
+    -------
+    dict[str, str]
+        ``{"xlsx_code": path, "xlsx_label": path, "sav": path}`` — không có
+        ``"sav"`` khi thiếu pyreadstat.
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     df = df[[c for c in df.columns if c not in _INTERNAL]].copy()
@@ -188,6 +275,7 @@ def export_data(df: pd.DataFrame, metadata: dict, out_dir: "str | Path",
 
 
 def _is_number(k) -> bool:
+    """True nếu ``k`` chuyển được sang float (dùng để lọc code là số)."""
     try:
         float(k)
         return True

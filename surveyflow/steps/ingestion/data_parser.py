@@ -1,4 +1,17 @@
-"""Parse Qme survey rows into flat records, then encode answers to numeric codes."""
+"""Parse các dòng trả lời QMe (row pages) thành record phẳng, rồi mã hoá câu trả lời thành code số.
+
+Đây là đường ingestion **row-pages** (đường cũ, dùng response của get_survey_rows);
+đường export chuẩn hiện nay nằm ở ``export_parser.py``. Luồng 3 bước:
+
+1. ``parse_rows``           : các trang rows (dict JSON) → list record thô
+   (mỗi respondent 1 dict, key nội bộ ``q{position}`` / ``q{pos}_r{row}`` / ``q{pos}_o{code}``).
+2. ``encode_records``       : record thô → record đã mã hoá (SA → int, NUM → số,
+   gender/area/personal-income dạng text → code).
+3. ``records_to_dataframe`` : record → DataFrame có thứ tự cột chuẩn, cột câu hỏi được
+   đổi tên theo ``label`` trong metadata.
+
+Được ``IngestionStep._run_rows`` gọi.
+"""
 
 from __future__ import annotations
 
@@ -15,25 +28,71 @@ logger = logging.getLogger(__name__)
 # ─────────────────────────────────────────────
 
 def _fmt_text(answer: Any) -> str:
+    """Chuyển câu trả lời scalar thành chuỗi đã strip; giá trị rỗng/falsy → ``""``.
+
+    Parameters
+    ----------
+    answer : Any
+        Giá trị ``answer`` của 1 câu trong row (text, số, None...).
+
+    Returns
+    -------
+    str
+    """
     return str(answer).strip() if answer else ""
 
 
 def _fmt_multiplechoice(answer: Any) -> str:
-    """Semicolon-separated answer_names."""
+    """Nối các ``answer_name`` của câu MA (multiplechoice) bằng dấu ``;``.
+
+    Parameters
+    ----------
+    answer : Any
+        List các dict có key ``answer_name``; nếu không phải list thì xử lý như text
+        qua ``_fmt_text``.
+
+    Returns
+    -------
+    str
+        VD ``"1;3;5"``.
+    """
     if not isinstance(answer, list):
         return _fmt_text(answer)
     return ";".join(a["answer_name"] for a in answer if a.get("answer_name"))
 
 
 def _fmt_ranking(answer: Any) -> str:
-    """Ordered semicolon-separated answer_names (rank-1 first)."""
+    """Nối các ``answer_name`` của câu ranking bằng dấu ``;``, giữ thứ tự (rank 1 trước).
+
+    Parameters
+    ----------
+    answer : Any
+        List các dict có key ``answer_name`` theo thứ tự xếp hạng; không phải list →
+        xử lý như text qua ``_fmt_text``.
+
+    Returns
+    -------
+    str
+        VD ``"2;1;3"``.
+    """
     if not isinstance(answer, list):
         return _fmt_text(answer)
     return ";".join(a["answer_name"] for a in answer if a.get("answer_name"))
 
 
 def _fmt_multiplenumber(answer: Any) -> str:
-    """answer1:num1|answer2:num2"""
+    """Định dạng câu multiplenumber thành ``answer1:num1|answer2:num2``.
+
+    Parameters
+    ----------
+    answer : Any
+        List các dict có ``answer_name`` và ``number``; không phải list → xử lý như
+        text qua ``_fmt_text``.
+
+    Returns
+    -------
+    str
+    """
     if not isinstance(answer, list):
         return _fmt_text(answer)
     return "|".join(
@@ -43,11 +102,35 @@ def _fmt_multiplenumber(answer: Any) -> str:
 
 
 def _fmt_photo(rq: dict) -> str:
+    """Nối danh sách URL ảnh (``rq["images"]``) của câu photo bằng dấu ``;``.
+
+    Parameters
+    ----------
+    rq : dict
+        Entry câu hỏi trong row (``row["questions"][i]``).
+
+    Returns
+    -------
+    str
+    """
     return ";".join(rq.get("images", []))
 
 
 def _fmt_location(loc: Any) -> str:
-    """[lat, lon] → 'lat,lon'"""
+    """Chuyển toạ độ ``[lat, lon]`` thành chuỗi ``'lat,lon'``.
+
+    Hiện không được formatter nào trong module gọi (giữ lại làm helper).
+
+    Parameters
+    ----------
+    loc : Any
+        List/tuple 2 phần tử ``[lat, lon]``; giá trị khác → chuỗi đã strip,
+        falsy → ``""``.
+
+    Returns
+    -------
+    str
+    """
     if isinstance(loc, (list, tuple)) and len(loc) == 2:
         return f"{loc[0]},{loc[1]}"
     return str(loc).strip() if loc else ""
@@ -70,6 +153,21 @@ _ROW_TYPE_FORMATTERS = {
 
 
 def _raw_answer(rq: dict) -> str:
+    """Serialize câu trả lời của 1 câu (không phải matrix) thành chuỗi thô theo ``type``.
+
+    ``photo`` → ``_fmt_photo``; các type scalar (``_SCALAR_ROW_TYPES``) → ``_fmt_text``;
+    ``multiplechoice``/``ranking``/``multiplenumber`` → formatter tương ứng; type khác →
+    ``_fmt_text``. Được ``_parse_single_row`` gọi.
+
+    Parameters
+    ----------
+    rq : dict
+        Entry câu hỏi trong row, có ``type`` và ``answer``.
+
+    Returns
+    -------
+    str
+    """
     rtype = rq.get("type", "")
     if rtype == "photo":
         return _fmt_photo(rq)
@@ -86,7 +184,19 @@ def _raw_answer(rq: dict) -> str:
 # ─────────────────────────────────────────────
 
 def build_question_id_map(definition_questions: list[dict]) -> dict[int, int]:
-    """question_id → position."""
+    """Dựng map ``question_id → position`` từ danh sách câu hỏi của definition.
+
+    Được ``parse_rows`` gọi để tìm vị trí (``q{pos}``) của từng câu trong row.
+
+    Parameters
+    ----------
+    definition_questions : list[dict]
+        ``definition["questions"]``; câu nào không có ``question_id`` bị bỏ qua.
+
+    Returns
+    -------
+    dict[int, int]
+    """
     return {q["question_id"]: q["position"] for q in definition_questions if "question_id" in q}
 
 
@@ -94,12 +204,28 @@ def _get_other_col_code(
     raw_ans: Any,
     other_codes: list[str],
 ) -> str | None:
-    """Determine the 'other' choice code to use for the other_text column name.
+    """Xác định code lựa chọn "other" dùng để đặt tên cột other_text (``q{pos}_o{code}``).
 
-    For SA (scalar answer): the answer value IS the selected code.
-    For MA semicolon string: parse and find the matching other code.
-    For MA (list answer):    find which selected code is in ``other_codes``.
-    Returns the code string (e.g. ``"9"``), or ``None`` when undecidable.
+    Được ``_parse_single_row`` gọi khi câu có ``other_text`` dạng 1 chuỗi.
+
+    - SA (answer scalar số): chính giá trị answer LÀ code đã chọn.
+    - MA dạng chuỗi ``;`` (VD ``"1;5;11"``): tách và tìm code khớp ``other_codes``.
+    - MA dạng list: tìm code đã chọn (``answer_name`` hoặc ``answer_id``) nằm trong
+      ``other_codes``.
+    - Không tìm thấy khớp → fallback về ``other_codes[0]``.
+
+    Parameters
+    ----------
+    raw_ans : Any
+        Giá trị ``answer`` gốc của câu (int/float, str hoặc list dict).
+    other_codes : list[str]
+        Các code "other" của câu (từ ``other_choice_codes`` trong metadata).
+
+    Returns
+    -------
+    str | None
+        Chuỗi code (VD ``"9"``), hoặc ``None`` khi ``other_codes`` rỗng (không xác định
+        được).
     """
     if not other_codes:
         return None
@@ -138,6 +264,38 @@ def _parse_single_row(
     question_id_map: dict[int, int],
     other_codes_map: dict[int, list[str]] | None = None,
 ) -> dict:
+    """Chuyển 1 row (1 respondent) thành 1 record phẳng với key nội bộ.
+
+    Được ``parse_rows`` gọi cho từng row. Record gồm 5 cột meta (``task_id``,
+    ``date_time``, ``Key_in_date``, ``lastmodified_date``, ``profile_status``) cộng:
+
+    - Câu thường: ``q{pos}`` = chuỗi thô từ ``_raw_answer``; other_text →
+      ``q{pos}_o{code}`` (nếu ``other_text`` là list và có ``other_codes`` thì ghép
+      lần lượt với các code other được chọn theo thứ tự answer), fallback
+      ``q{pos}_other`` khi không xác định được code.
+    - Câu matrix (type int thuộc ``_MATRIX_ROW_TYPES`` = {4, 5, 28, 29}, format=code trả
+      ``{"row": int, "col": int}``): bung thành ``q{pos}_r{row}`` = các col nối ``;``.
+      other_text từng ô (format mới, nằm trong từng answer item) → ``q{pos}_r{r}_o{c}``;
+      other_text cấp câu (format cũ ``rq["other_text"]``) → gán cho row đầu tiên chọn
+      cột "other", không xác định được row → ``q{pos}_other``.
+
+    Câu có ``question_id`` không có trong definition bị log warning và bỏ qua; position
+    trùng chỉ lấy lần xuất hiện đầu.
+
+    Parameters
+    ----------
+    row : dict
+        1 phần tử của ``page["rows"]``.
+    question_id_map : dict[int, int]
+        Map ``question_id → position`` (từ ``build_question_id_map``).
+    other_codes_map : dict[int, list[str]] | None, default None
+        Map ``{question_id: [other_choice_code, ...]}`` để đặt tên cột other_text.
+
+    Returns
+    -------
+    dict
+        Record thô của respondent.
+    """
     record: dict[str, Any] = {
         "task_id":           row.get("task_id", ""),
         "date_time":         row.get("date_time", ""),
@@ -235,17 +393,30 @@ def parse_rows(
     profile_status: list[str] | None = None,
     other_codes_map: dict[int, list[str]] | None = None,
 ) -> list[dict]:
-    """Return list of raw records (one per respondent).
+    """Trả về danh sách record thô (mỗi respondent 1 record) từ các trang rows.
+
+    Bước 1 của đường row-pages, được ``IngestionStep._run_rows`` gọi. Lọc theo
+    ``profile_status`` (không phân biệt hoa/thường) rồi gọi ``_parse_single_row``.
 
     Parameters
     ----------
-    profile_status
-        Whitelist of statuses to keep. Defaults to ``["approved"]``.
-        Pass an empty list ``[]`` to include all statuses.
-    other_codes_map
-        Mapping ``{question_id: [other_choice_code, ...]}``.
-        Used to name other_text columns as ``q{pos}_o{code}``.
-        Built from metadata by the caller (IngestionStep).
+    rows_pages : list[dict]
+        Các response thô của get_survey_rows, mỗi trang có key ``rows``.
+    definition : dict
+        Response get_survey_definition; dùng ``definition["questions"]`` để map
+        ``question_id → position``.
+    profile_status : list[str] | None, default None
+        Whitelist các trạng thái được giữ. ``None`` → mặc định
+        ``["approved", "pending"]`` (theo code). Truyền list rỗng ``[]`` để giữ tất cả
+        trạng thái.
+    other_codes_map : dict[int, list[str]] | None, default None
+        Map ``{question_id: [other_choice_code, ...]}``, dùng để đặt tên cột other_text
+        dạng ``q{pos}_o{code}``. Do caller (IngestionStep) dựng từ metadata.
+
+    Returns
+    -------
+    list[dict]
+        Danh sách record thô.
     """
     if profile_status is None:
         profile_status = ["approved", "pending"]
@@ -271,7 +442,22 @@ from surveyflow.steps.ingestion.metadata_parser import CODEABLE_TYPES, AREA_BASE
 
 
 def _parse_number(value: Any) -> int | float | str:
-    """Parse formatted number strings: '1,200,000' → 1200000, '32' → 32."""
+    """Parse chuỗi số có định dạng: ``'1,200,000'`` → 1200000, ``'32'`` → 32.
+
+    Bỏ dấu phẩy và khoảng trắng rồi thử ``int`` → ``float``. Được ``encode_records``
+    dùng cho câu NUM.
+
+    Parameters
+    ----------
+    value : Any
+        Giá trị thô.
+
+    Returns
+    -------
+    int | float | str
+        Số đã parse; ``""`` nếu ``value`` là None/rỗng; chuỗi gốc đã strip nếu không
+        parse được.
+    """
     if value is None or value == "":
         return ""
     s = str(value).replace(",", "").replace(" ", "").strip()
@@ -291,7 +477,20 @@ def build_encoding_map(
     raw_records: list[dict],
     metadata: dict,
 ) -> dict[str, dict[str, int]]:
-    """Deprecated — kept for backward compatibility; always returns empty dict."""
+    """Deprecated — chỉ giữ để tương thích ngược; luôn trả về dict rỗng.
+
+    Parameters
+    ----------
+    raw_records : list[dict]
+        Không dùng.
+    metadata : dict
+        Không dùng.
+
+    Returns
+    -------
+    dict[str, dict[str, int]]
+        Luôn là ``{}``.
+    """
     return {}
 
 
@@ -299,7 +498,19 @@ def enrich_metadata_values(
     metadata: dict,
     encoding_map: dict[str, dict[str, int]],
 ) -> None:
-    """Deprecated — kept for backward compatibility; no-op."""
+    """Deprecated — chỉ giữ để tương thích ngược; không làm gì (no-op).
+
+    Parameters
+    ----------
+    metadata : dict
+        Không dùng.
+    encoding_map : dict[str, dict[str, int]]
+        Không dùng.
+
+    Returns
+    -------
+    None
+    """
     pass
 
 
@@ -452,17 +663,41 @@ _INCOME_DONT_KNOW: frozenset[str] = frozenset({
 
 
 def _recode_gender(value: Any) -> Any:
-    """'Nam'/'Nữ' / 'Male'/'Female' → 1 / 2."""
+    """Recode giới tính dạng text: ``'Nam'/'Male'/'m'/'1'`` → 1, ``'Nữ'/'Female'/'f'/'2'`` → 2.
+
+    Parameters
+    ----------
+    value : Any
+        Câu trả lời gốc (so sánh sau khi strip + lowercase).
+
+    Returns
+    -------
+    Any
+        1/2, hoặc ``value`` gốc nếu không khớp ``_GENDER_RECODE``.
+    """
     return _GENDER_RECODE.get(str(value).strip().lower(), value)
 
 
 def _income_lower_bound(text: str) -> float:
-    """Extract the lower-bound number from a VND range string.
+    """Lấy cận dưới (số đầu tiên) từ chuỗi khoảng thu nhập VND, dùng làm key sort.
+
+    Được ``encode_records`` dùng để sắp xếp các khoảng personal-income từ thấp đến cao.
 
     '10,000,001 - 15,000,000 VND' → 10000001.0
-    'Under 5,000,000 VND'         → 0.0
+    'Under 5,000,000 VND'         → 0.0 (theo mô tả gốc; thực tế code lấy số đầu tiên
+                                    tìm được nên sẽ ra 5000000.0 — vẫn sort đúng vị trí
+                                    thấp nhất nếu các khoảng không chồng nhau)
     'Over 70,000,000 VND'         → 70000000.0
-    Unrecognised                   → inf  (sorts to end)
+    Không nhận dạng được          → inf  (xếp cuối)
+
+    Parameters
+    ----------
+    text : str
+        Nhãn khoảng thu nhập.
+
+    Returns
+    -------
+    float
     """
     import re
     nums = re.findall(r'[\d,]+', text)
@@ -475,7 +710,18 @@ def _income_lower_bound(text: str) -> float:
 
 
 def _col_to_meta_map(metadata: dict) -> dict[str, dict]:
-    """Build {q{position}: metadata_entry} lookup from metadata."""
+    """Dựng lookup ``{"q{position}": metadata_entry}`` từ metadata.
+
+    Parameters
+    ----------
+    metadata : dict
+        Kết quả ``parse_metadata``; đọc ``metadata["questions"]``, bỏ qua entry không
+        có ``position``.
+
+    Returns
+    -------
+    dict[str, dict]
+    """
     return {
         f"q{meta['position']}": meta
         for meta in metadata["questions"].values()
@@ -488,16 +734,40 @@ def encode_records(
     metadata: dict,
     encoding_map: dict[str, dict[str, int]] | None = None,   # kept for compat, ignored
 ) -> list[dict]:
-    """Convert answers to numeric codes.
+    """Mã hoá câu trả lời trong record thô thành code số.
 
-    SA  (singlechoice)      → int            (API already returns integer code)
-    SA  gender              → int  1/2       (text → code via _GENDER_RECODE)
-    SA  area                → int  10-71/2109  (text → QMe province code via _AREA_ALIASES;
-                                               unknown provinces are logged and skipped)
-    SA  personal-income     → int  1-12/99   (text matched against choices_i18n)
-    MA  (multiplechoice)    → "1;3;5"        (API already returns code string)
-    ranking                 → "2;1;3"        (same)
-    NUM                     → int / float    (parse numeric string)
+    Bước 2 của đường row-pages, được ``IngestionStep._run_rows`` gọi sau ``parse_rows``.
+
+    SA  (singlechoice)      → int            (API đã trả sẵn code số nguyên)
+    SA  gender              → int  1/2       (text → code qua _GENDER_RECODE)
+    SA  area                → int  10-71/2109  (text → mã tỉnh QMe qua _AREA_ALIASES;
+                                               tỉnh không nhận dạng được bị log warning
+                                               và giữ nguyên text)
+    SA  personal-income     → int  1-12/99   (các khoảng text gặp trong data được sort
+                                               theo cận dưới, đánh code 1..N; biến thể
+                                               "không biết" → 99)
+    MA  (multiplechoice)    → "1;3;5"        (API đã trả sẵn chuỗi code)
+    ranking                 → "2;1;3"        (tương tự)
+    NUM                     → int / float    (parse chuỗi số)
+
+    Tác dụng phụ: ghi đè ``choices_i18n`` của câu area (= ``AREA_BASE_CHOICES``) và câu
+    personal-income (các khoảng đã sort + "99") ngay trong ``metadata`` (in-place) để
+    xuất hiện trong metadata.json. Cột meta, cột không có trong metadata và giá trị rỗng
+    được giữ nguyên.
+
+    Parameters
+    ----------
+    raw_records : list[dict]
+        Kết quả ``parse_rows``.
+    metadata : dict
+        Kết quả ``parse_metadata`` (bị sửa in-place như trên).
+    encoding_map : dict[str, dict[str, int]] | None, default None
+        Giữ để tương thích ngược, bị bỏ qua.
+
+    Returns
+    -------
+    list[dict]
+        Danh sách record đã mã hoá (record mới, không sửa ``raw_records``).
     """
     col_to_meta = _col_to_meta_map(metadata)
 
@@ -628,10 +898,36 @@ EXCLUDED_ANSWER_TYPES = {"audio", "record", "reward", "instruction", "user-name"
 
 
 def records_to_dataframe(records: list[dict], definition: dict, metadata: dict):
-    """Ordered DataFrame: meta cols + q1…qN (+ _other and matrix sub-cols).
+    """Dựng DataFrame có thứ tự: cột meta + q1…qN (+ cột _other và sub-col matrix).
 
-    Question columns are renamed from internal ``q{pos}`` keys to the
-    question's ``label`` field.  Duplicate labels raise ``ValueError``.
+    Bước 3 của đường row-pages, được ``IngestionStep._run_rows`` gọi. Thứ tự cột theo
+    thứ tự câu trong ``definition["questions"]``; câu matrix bung theo ``children`` của
+    metadata; mỗi cột other_text đứng ngay sau cột cha. Cột other_text được tạo sẵn từ
+    ``other_choice_codes`` trong metadata (kể cả khi không có data) và bổ sung các cột
+    other thực tế trong record (VD fallback ``_other``). Cột thiếu trong data được thêm
+    với giá trị ``""``; NaN → ``""``.
+
+    Cột câu hỏi được đổi tên từ key nội bộ ``q{pos}`` sang field ``label`` của câu
+    (sub-col matrix → ``{label}_r{row_index}``, other → ``{label}_o{code}`` /
+    ``{label}_other``).
+
+    Parameters
+    ----------
+    records : list[dict]
+        Record đã mã hoá (kết quả ``encode_records``).
+    definition : dict
+        Response get_survey_definition (dùng thứ tự ``questions`` và ``position``).
+    metadata : dict
+        Kết quả ``parse_metadata``.
+
+    Returns
+    -------
+    pd.DataFrame
+
+    Raises
+    ------
+    ValueError
+        Khi có label trùng nhau (tên cột rawdata phải duy nhất).
     """
     import pandas as pd
 
@@ -696,7 +992,7 @@ def records_to_dataframe(records: list[dict], definition: dict, metadata: dict):
                     bucket.append(k)
 
     def _append_other_cols(parent_col: str, parent_label: str) -> None:
-        """Append other-text cols that belong to parent_col, with rename entries."""
+        """Thêm các cột other_text thuộc ``parent_col`` vào q_cols kèm tên mới theo ``parent_label``."""
         for other_col in sorted(other_by_parent.get(parent_col, [])):
             q_cols.append(other_col)
             m = _OTHER_COL_RE.match(other_col)

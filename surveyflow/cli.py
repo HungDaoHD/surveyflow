@@ -1,25 +1,72 @@
-"""CLI entry point for surveyflow.
+"""Entry point dòng lệnh (CLI) của surveyflow.
 
-Installed as ``surveyflow-run`` after ``pip install surveyflow``.
-Also callable directly via ``python run_pipeline.py`` in the project root.
+Được cài thành lệnh ``surveyflow-run`` sau ``pip install surveyflow``; cũng gọi được trực
+tiếp qua ``python run_pipeline.py`` ở thư mục gốc project. CLI đọc input từ ``mcp/``
+(hoặc file .xlsx/.zip), dựng ``PipelineConfig`` rồi chạy ``Pipeline`` và in đường dẫn
+các file output.
 
-Folder layout
--------------
+Options (tham số dòng lệnh của ``surveyflow-run``)
+---------------------------------------------------
+--mcp-dir DIR
+    Thư mục chứa definition.json (bắt buộc khi cần ingestion hoặc ``--metadata-only``).
+--export-csv PATH
+    Đường dẫn data_export.csv (chế độ mới, ``prepare_survey_data_file``). Bỏ trống →
+    chế độ cũ đọc ``rows_page_*.json``.
+--xlsx-input PATH
+    File .xlsx 2 sheet "Question"+"Data" hoặc file .zip export QMe; tự convert thành
+    definition.json + data_export.csv trong ``--mcp-dir`` rồi chạy như ``--export-csv``.
+    Luôn đọc các warning của converter.
+--output-dir DIR
+    Thư mục output gốc của survey (bắt buộc); bên trong có data/, datatable/, vX/.
+--data-dir DIR
+    Thư mục rawdata.csv + metadata.json (mặc định ``{output_dir}/data``).
+--version TAG
+    Tên thư mục version, VD ``v1`` (mặc định: timestamp tự sinh).
+--datatable-config PATH
+    Đường dẫn datatable.json (mặc định ``{output_dir}/datatable/datatable.json`` nếu
+    tồn tại; không có → chỉ ingestion).
+--force-ingestion
+    Chạy lại ingestion dù data/rawdata.csv đã có (sau khi fetch data mới).
+--profile-status LIST
+    Các trạng thái profile giữ lại, phân tách bằng dấu phẩy, VD ``approved,pending``
+    (mặc định ``approved``).
+--metadata-only
+    Chỉ parse definition.json → ghi metadata.json (không cần data_export.csv).
+--run-quality
+    Chạy quality check (show_condition + contradiction), ghi
+    ``quality/quality_report.json`` + ``quality/flagged_profiles.csv``.
+--lang LANG
+    Ngôn ngữ nhãn trong bảng: ``vi`` (mặc định) hoặc ``en``.
+--appendix
+    Sinh slides.pptx (appendix biểu đồ) sau bước bảng (cần python-pptx).
+--export-data
+    Ghi data.sav (cần pyreadstat) + data_code.xlsx + data_label.xlsx vào thư mục
+    version, gồm cả biến derived và FT đã code.
+--analysis [PATH]
+    Chạy phân tích nâng cao (penalty, psm, correlation, regression, kda, ca, kmeans),
+    ghi analysis.xlsx vào thư mục version. Không truyền PATH → dùng
+    ``{output_dir}/analysis/analysis.json``.
+
+Ingestion tự bị bỏ qua khi ``{data_dir}/rawdata.csv`` đã tồn tại (trừ khi có
+``--force-ingestion``).
+
+Folder layout (cấu trúc thư mục)
+--------------------------------
 output/SURVEY_NAME/
-├── mcp/                ← definition.json + rows_page_*.json OR data_export.csv
-├── data/               ← rawdata.csv + metadata.json (generated once from mcp/)
-├── datatable/          ← datatable.json (managed by Claude)
-├── v1/                 ← datatable.xlsx only
+├── mcp/                ← definition.json + rows_page_*.json HOẶC data_export.csv
+├── data/               ← rawdata.csv + metadata.json (sinh 1 lần từ mcp/)
+├── datatable/          ← datatable.json (do Claude quản lý)
+├── v1/                 ← datatable.xlsx (+ chart_data.json, slides.pptx, ...)
 └── v2/
 
-Usage — old mode (get_survey_rows)::
+Usage — chế độ cũ (get_survey_rows)::
 
     surveyflow-run \\
         --mcp-dir    output/VN8947/mcp \\
         --output-dir output/VN8947     \\
         --version    v1
 
-Usage — new mode (prepare_survey_data_file)::
+Usage — chế độ mới (prepare_survey_data_file)::
 
     surveyflow-run \\
         --mcp-dir    output/VN8947/mcp              \\
@@ -27,13 +74,13 @@ Usage — new mode (prepare_survey_data_file)::
         --output-dir output/VN8947                  \\
         --version    v1
 
-Usage — table-only (data/ already exists)::
+Usage — chỉ chạy bảng (data/ đã có sẵn)::
 
     surveyflow-run \\
         --output-dir output/VN8947 \\
         --version    v2
 
-Usage — force re-ingestion::
+Usage — ép chạy lại ingestion::
 
     surveyflow-run \\
         --mcp-dir         output/VN8947/mcp \\
@@ -41,8 +88,8 @@ Usage — force re-ingestion::
         --version         v3                \\
         --force-ingestion
 
-Usage — flat "Question"+"Data" xlsx input (alternative source format, see
-surveyflow.steps.ingestion.flat_xlsx_import for the grouping heuristics)::
+Usage — input xlsx phẳng "Question"+"Data" (định dạng nguồn thay thế, xem
+surveyflow.steps.ingestion.flat_xlsx_import để biết heuristic gom nhóm)::
 
     surveyflow-run \\
         --xlsx-input      "VN9013 - Lighting product.xlsx" \\
@@ -62,7 +109,28 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
 
 def _load_mcp_rows(mcp_dir: Path) -> tuple[dict, list[dict]]:
-    """Old mode: load definition.json + rows_page_*.json from *mcp_dir*."""
+    """Chế độ cũ: nạp definition.json + các rows_page_*.json từ *mcp_dir*.
+
+    Được ``main()`` gọi khi cần ingestion mà không có ``--export-csv`` / ``--xlsx-input``.
+    Bỏ qua file có tên kết thúc ``_text``; các trang được sắp theo tên file. Lưu ý: hàm
+    ghi đè lại definition.json và từng rows_page_*.json dưới dạng JSON đã format lại
+    (indent 2, giữ Unicode).
+
+    Parameters
+    ----------
+    mcp_dir : Path
+        Thư mục mcp/ chứa definition.json và rows_page_*.json.
+
+    Returns
+    -------
+    tuple[dict, list[dict]]
+        ``(definition, rows_pages)``.
+
+    Raises
+    ------
+    FileNotFoundError
+        Không có definition.json hoặc không có file rows_page_*.json nào.
+    """
     def_path = mcp_dir / "definition.json"
     if not def_path.exists():
         raise FileNotFoundError(f"definition.json not found in {mcp_dir}")
@@ -92,7 +160,28 @@ def _load_mcp_rows(mcp_dir: Path) -> tuple[dict, list[dict]]:
 
 
 def _load_mcp_export(mcp_dir: Path, export_csv: Path) -> tuple[dict, "pd.DataFrame"]:
-    """New mode: load definition.json + parse data_export.csv."""
+    """Chế độ mới: nạp definition.json + parse data_export.csv.
+
+    Được ``main()`` gọi khi có ``--export-csv`` (hoặc sau khi ``--xlsx-input`` đã convert).
+    Definition.json được ghi đè lại dưới dạng JSON đã format (indent 2, giữ Unicode).
+
+    Parameters
+    ----------
+    mcp_dir : Path
+        Thư mục mcp/ chứa definition.json.
+    export_csv : Path
+        Đường dẫn file data_export.csv (parse bằng ``parse_export_csv``).
+
+    Returns
+    -------
+    tuple[dict, pandas.DataFrame]
+        ``(definition, export_df)``.
+
+    Raises
+    ------
+    FileNotFoundError
+        Không có definition.json hoặc không có file export CSV.
+    """
     from surveyflow.steps.ingestion.export_parser import parse_export_csv
 
     def_path = mcp_dir / "definition.json"
@@ -112,6 +201,35 @@ def _load_mcp_export(mcp_dir: Path, export_csv: Path) -> tuple[dict, "pd.DataFra
 
 
 def main(argv: list[str] | None = None) -> None:
+    """Chạy lệnh ``surveyflow-run``: parse tham số, nạp input, chạy Pipeline, in kết quả.
+
+    Các bước: parse argv (xem danh sách option ở module docstring); quyết định
+    ``skip_ingestion`` (rawdata.csv đã có và không ``--force-ingestion``); nếu cần
+    definition thì (tuỳ chọn) convert ``--xlsx-input``, rồi nạp theo
+    ``--metadata-only`` / chế độ mới / chế độ cũ; tìm datatable.json mặc định; dựng
+    ``PipelineConfig`` và gọi ``Pipeline.run()``; cuối cùng in các key output
+    (``metadata_path``, ``rawdata_path``, ``export_paths``, ``analysis_path``,
+    ``quality_report_path`` + tóm tắt, ``datatable_path``, ``slides_path``, số dòng,
+    version).
+
+    Parameters
+    ----------
+    argv : list[str] | None, optional
+        Danh sách tham số dòng lệnh (không gồm tên chương trình). ``None`` (mặc định)
+        → argparse đọc ``sys.argv[1:]``. Truyền list khi gọi từ code/test.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    SystemExit
+        Tham số không hợp lệ, hoặc thiếu ``--mcp-dir`` / definition.json khi cần
+        (qua ``parser.error``).
+    FileNotFoundError, ValueError
+        Lỗi truyền lên từ các hàm nạp file hoặc ``Pipeline.run``.
+    """
     from surveyflow import Pipeline, PipelineConfig
 
     parser = argparse.ArgumentParser(

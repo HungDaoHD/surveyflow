@@ -1,4 +1,17 @@
-"""Vectorized evaluation of show_condition / contradiction rules against rawdata."""
+"""Đánh giá vector hoá (theo cả DataFrame) các điều kiện show_condition / contradiction trên rawdata.
+
+Được ``QualityStep`` dùng để xác định với từng respondent: câu hỏi có nên hiển thị
+không, có câu trả lời không, luật mâu thuẫn nào bị kích hoạt, và mô tả điều kiện
+dưới dạng chuỗi dễ đọc cho báo cáo.
+
+Cấu trúc 1 condition node (đã dịch sang label câu hỏi):
+
+- Node gộp: ``{"condition": "AND" | "OR", "rules": [node, ...]}``
+- Node lá: ``{"question": "<label>", "operator": "...", "codes": [...]}`` (so sánh lựa
+  chọn), ``{"question": ..., "operator": ..., "value": ...}`` (so sánh số / count),
+  ``{"question": ..., "operator": ..., "compare_question": "<label khác>"}`` (so
+  sánh 2 câu), kèm tuỳ chọn ``ignore_no_data`` (0/1).
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -9,10 +22,22 @@ import pandas as pd
 # ── Public helpers ─────────────────────────────────────────────────────────────
 
 def build_label_to_q(questions: dict[str, dict]) -> dict[str, dict]:
-    """Build {question_label: q_meta} from metadata ``questions`` dict.
+    """Dựng dict ``{label câu hỏi: q_meta}`` từ dict ``questions`` của metadata.
 
-    Includes both top-level questions and their matrix sub-questions so that
-    translated compound ids like ``"Q10_r1"`` can be resolved during evaluation.
+    Gồm cả câu cấp cao nhất lẫn các sub-question của câu matrix, để khi đánh giá
+    điều kiện có thể tra được các id ghép như ``"Q10_r1"``. ``QualityStep.run`` gọi
+    1 lần rồi truyền kết quả vào các hàm ``eval_*`` / ``describe_trigger``.
+
+    Parameters
+    ----------
+    questions : dict[str, dict]
+        ``metadata["questions"]`` — key là question id, value là metadata câu hỏi
+        (có ``label``, có thể có ``sub_questions``).
+
+    Returns
+    -------
+    dict[str, dict]
+        Map label → metadata câu hỏi / sub-question (entry không có ``label`` bị bỏ qua).
     """
     label_map: dict[str, dict] = {}
     for q in questions.values():
@@ -30,14 +55,36 @@ def eval_condition_vec(
     df: pd.DataFrame,
     label_to_q: dict[str, dict],
 ) -> pd.Series:
-    """Recursively evaluate a translated condition node against the full DataFrame.
+    """Đánh giá đệ quy 1 condition node (đã dịch sang label) trên toàn bộ DataFrame.
 
-    Returns a boolean Series — True means the condition is met for that row.
+    ``QualityStep.run`` gọi cho show_condition và contradiction rules;
+    ``describe_trigger`` gọi lại cho từng nhánh con.
 
-    Handles:
-    - AND / OR compound nodes
-    - Leaf rules with ``codes`` (SA/MA select comparison)
-    - Leaf rules with ``value`` (numeric comparison)
+    Xử lý:
+
+    - Node rỗng → mọi dòng ``True``.
+    - Node gộp AND / OR (``condition`` + ``rules``; ``rules`` rỗng → mọi dòng ``True``).
+    - Node lá: ``is_null`` / ``is_not_null`` (dựa trên ``has_answer_vec``);
+      ``compare_question`` (so với câu khác); operator ``count_*`` (đếm số lựa chọn MA);
+      ``codes`` (so sánh lựa chọn SA/MA); còn lại là so sánh số với ``value``.
+    - Label câu hỏi không có trong ``label_to_q`` → mọi dòng ``False``.
+    - ``ignore_no_data`` = 0 (mặc định) → dòng không có câu trả lời luôn ``False``
+      (tránh ``not_in`` / ``not_equal``... kích hoạt trên giá trị rỗng); 1 → giữ
+      nguyên kết quả.
+
+    Parameters
+    ----------
+    node : dict
+        Condition node (gộp hoặc lá), xem module docstring.
+    df : pandas.DataFrame
+        Rawdata của toàn bộ respondent.
+    label_to_q : dict[str, dict]
+        Map label → metadata câu hỏi, từ ``build_label_to_q``.
+
+    Returns
+    -------
+    pandas.Series
+        Series bool cùng index với ``df`` — ``True`` nghĩa là dòng đó thoả điều kiện.
     """
     if not node:
         return pd.Series(True, index=df.index)
@@ -89,11 +136,32 @@ _MATRIX_TYPES = {"Matrix_SA", "Matrix_MA", "Matrix_NUM"}
 
 
 def has_answer_vec(q_meta: dict, df: pd.DataFrame) -> pd.Series:
-    """True for each respondent that has a non-null, non-empty answer for *q_meta*.
+    """Trả ``True`` cho mỗi respondent có câu trả lời khác null, khác rỗng cho câu *q_meta*.
 
-    Matrix questions: True if ANY sub-question row has a value (not all required).
-    MA questions: True if any binary column == 1.
-    SA / NUM: True if the single column has a non-empty value.
+    Dùng trong ``eval_condition_vec`` (``is_null``/``is_not_null``, ``ignore_no_data``)
+    và trong ``QualityStep.run`` (phát hiện extraneous / routed_missing / missing).
+
+    - Câu matrix (``Matrix_SA``/``Matrix_MA``/``Matrix_NUM``): ``True`` nếu BẤT KỲ cột
+      sub-question nào có giá trị (không cần đủ mọi dòng); không tìm thấy cột
+      sub-question thì dùng ``rawdata_columns`` của câu cha.
+    - Câu MA: ``True`` nếu bất kỳ cột nhị phân (binary) nào khác null. Lưu ý: code
+      hiện kiểm tra ``notna()`` chứ không kiểm tra giá trị == 1.
+    - SA / ranking / NUM / sub-question: ``True`` nếu cột duy nhất có giá trị khác
+      rỗng và khác chuỗi ``"nan"``.
+    - Không tìm thấy cột nào trong ``df`` → mọi dòng ``False``.
+
+    Parameters
+    ----------
+    q_meta : dict
+        Metadata của câu hỏi (dùng ``answer_type``, ``rawdata_columns``, ``label``,
+        ``sub_questions``).
+    df : pandas.DataFrame
+        Rawdata của các respondent cần kiểm tra.
+
+    Returns
+    -------
+    pandas.Series
+        Series bool cùng index với ``df``.
     """
     atype    = q_meta.get("answer_type", "")
     raw_cols: list[str] = q_meta.get("rawdata_columns") or [q_meta.get("label", "")]
@@ -148,6 +216,31 @@ def _eval_select(
     raw_cols: list[str],
     df: pd.DataFrame,
 ) -> pd.Series:
+    """Đánh giá node lá có ``codes`` (so sánh mã lựa chọn của câu SA/MA).
+
+    Được ``eval_condition_vec`` gọi khi node lá có key ``codes``.
+
+    Parameters
+    ----------
+    codes : list[int]
+        Danh sách mã lựa chọn trong điều kiện.
+    operator : str
+        Câu MA: ``"equal_and"`` (phải chọn TẤT CẢ các mã), ``"not_in"`` /
+        ``"not_equal"`` (không chọn mã nào), operator khác (chọn ít nhất 1 mã).
+        Câu SA/ranking/khác: ``"equal"`` / ``"not_equal"`` (so với ``codes[0]``),
+        ``"in"`` / ``"not_in"``; operator khác → mọi dòng ``False``.
+    atype : str
+        ``answer_type`` của câu hỏi (``"MA"`` dùng cột nhị phân, còn lại dùng 1 cột).
+    raw_cols : list[str]
+        Các cột rawdata của câu hỏi.
+    df : pandas.DataFrame
+        Rawdata.
+
+    Returns
+    -------
+    pandas.Series
+        Series bool cùng index với ``df``; ``False`` hết nếu không có cột phù hợp.
+    """
     if not raw_cols:
         return pd.Series(False, index=df.index)
 
@@ -197,6 +290,28 @@ def _eval_numeric(
     raw_cols: list[str],
     df: pd.DataFrame,
 ) -> pd.Series:
+    """Đánh giá node lá so sánh số: giá trị cột đầu tiên của câu hỏi so với ``value``.
+
+    Được ``eval_condition_vec`` gọi khi node lá không có ``codes``,
+    ``compare_question`` và không phải operator ``count_*``.
+
+    Parameters
+    ----------
+    value : Any
+        Ngưỡng so sánh (ép về ``float``); ``None`` → mọi dòng ``False``.
+    operator : str
+        ``"equal"``, ``"not_equal"``, ``"greater"``, ``"greater_or_equal"``,
+        ``"less"``, ``"less_or_equal"``; operator khác → mọi dòng ``False``.
+    raw_cols : list[str]
+        Các cột rawdata của câu hỏi (chỉ dùng cột đầu tiên).
+    df : pandas.DataFrame
+        Rawdata.
+
+    Returns
+    -------
+    pandas.Series
+        Series bool cùng index với ``df``.
+    """
     if not raw_cols or value is None:
         return pd.Series(False, index=df.index)
     col = raw_cols[0]
@@ -222,10 +337,30 @@ def _eval_compare_question(
     df: pd.DataFrame,
     label_to_q: dict[str, dict],
 ) -> pd.Series:
-    """Compare a question's value (choice code or number) against another question's.
+    """So sánh giá trị (mã lựa chọn hoặc số) của 1 câu với giá trị của câu khác.
 
-    Only single-column questions can be compared. A row where either side is
-    empty always evaluates to False.
+    Được ``eval_condition_vec`` gọi khi node lá có ``compare_question``. Chỉ so được
+    câu 1 cột với câu 1 cột; dòng nào 1 trong 2 vế rỗng luôn ``False``.
+
+    Parameters
+    ----------
+    ref_label : str
+        Label của câu được so sánh tới (giá trị ``compare_question``).
+    operator : str
+        ``"equal"``, ``"not_equal"``, ``"greater"``, ``"greater_or_equal"``,
+        ``"less"``, ``"less_or_equal"``; operator khác → mọi dòng ``False``.
+    raw_cols : list[str]
+        Các cột rawdata của câu bên trái (phải đúng 1 cột).
+    df : pandas.DataFrame
+        Rawdata.
+    label_to_q : dict[str, dict]
+        Map label → metadata câu hỏi, dùng để tìm cột của ``ref_label``.
+
+    Returns
+    -------
+    pandas.Series
+        Series bool cùng index với ``df``; ``False`` hết nếu không tìm được câu/cột
+        hoặc một trong hai câu có nhiều hơn 1 cột.
     """
     ref_meta = label_to_q.get(ref_label)
     if ref_meta is None or not raw_cols:
@@ -257,7 +392,32 @@ def _eval_count(
     raw_cols: list[str],
     df: pd.DataFrame,
 ) -> pd.Series:
-    """Evaluate count_* operators: compare number of selected MA answers vs threshold."""
+    """Đánh giá operator ``count_*``: so số lựa chọn đã chọn (câu MA) với ngưỡng.
+
+    Được ``eval_condition_vec`` gọi khi ``operator`` bắt đầu bằng ``"count_"``.
+    Câu MA: đếm số cột nhị phân == 1 của mỗi respondent. Câu SA/NUM: coi như đếm
+    0/1 (có giá trị số hay không).
+
+    Parameters
+    ----------
+    value : Any
+        Ngưỡng (ép về ``float``); ``None`` → mọi dòng ``False``.
+    operator : str
+        ``"count_equal"``, ``"count_not_equal"``, ``"count_less"``,
+        ``"count_less_or_equal"``, ``"count_greater"``, ``"count_greater_or_equal"``;
+        hậu tố khác → mọi dòng ``False``.
+    atype : str
+        ``answer_type`` của câu hỏi (``"MA"`` hoặc loại khác).
+    raw_cols : list[str]
+        Các cột rawdata của câu hỏi.
+    df : pandas.DataFrame
+        Rawdata.
+
+    Returns
+    -------
+    pandas.Series
+        Series bool cùng index với ``df``.
+    """
     if value is None:
         return pd.Series(False, index=df.index)
     threshold = float(value)
@@ -290,7 +450,22 @@ def _eval_count(
 
 
 def describe_condition(node: dict) -> str:
-    """Return a compact human-readable string for a condition node."""
+    """Trả về chuỗi ngắn gọn, dễ đọc mô tả 1 condition node (dùng cho báo cáo quality).
+
+    VD ``"S1 in [1, 2] AND (Q3 greater 5)"``. Node gộp nối các nhánh con bằng
+    ``AND``/``OR`` (nhánh có dấu cách được bọc ngoặc); node lá có dạng
+    ``"<question> <operator> <codes | value | compare_question>"``.
+
+    Parameters
+    ----------
+    node : dict
+        Condition node (gộp hoặc lá); rỗng → trả ``""``.
+
+    Returns
+    -------
+    str
+        Chuỗi mô tả điều kiện.
+    """
     if not node:
         return ""
     if "condition" in node:
@@ -311,15 +486,32 @@ def describe_trigger(
     df: pd.DataFrame,
     label_to_q: dict[str, dict],
 ) -> str:
-    """Return a compact string describing only the sub-conditions that are True for *df*.
+    """Trả về chuỗi ngắn gọn chỉ mô tả các điều kiện con đang ``True`` với *df*.
 
-    Designed for single-row DataFrames.  Walks the condition tree and returns
-    only the OR/AND branches that actually evaluated to True, making it easy to
-    see *which* specific rule fired for a given respondent.
+    Thiết kế cho DataFrame 1 dòng (1 respondent). Duyệt cây điều kiện và chỉ giữ
+    các nhánh OR/AND thực sự ``True``, giúp thấy rõ luật *nào* đã kích hoạt cho
+    respondent đó. ``QualityStep.run`` gọi cho các vi phạm ``routed_missing`` và
+    ``contradiction`` (ghi vào cột ``condition_trigger``).
 
-    - OR node  → include only the True children
-    - AND node → include all children (all must be True for AND to be True)
-    - Leaf     → delegate to describe_condition
+    - List ở cấp cao nhất → coi như AND ngầm định, chỉ giữ các phần tử ``True``.
+    - Node OR → chỉ giữ các nhánh con ``True``.
+    - Node AND → giữ các nhánh con ``True`` (với AND đã ``True`` thì là tất cả).
+    - Node lá → chuyển cho ``describe_condition`` (caller đã xác nhận nó ``True``).
+    - Lỗi khi đánh giá 1 nhánh con → bỏ qua nhánh đó.
+
+    Parameters
+    ----------
+    node : dict | list | None
+        Condition node, list các node, hoặc ``None``/rỗng (→ trả ``""``).
+    df : pandas.DataFrame
+        Rawdata, thường chỉ 1 dòng (``df.loc[[idx]]``).
+    label_to_q : dict[str, dict]
+        Map label → metadata câu hỏi, từ ``build_label_to_q``.
+
+    Returns
+    -------
+    str
+        Chuỗi mô tả các nhánh đã kích hoạt; ``""`` nếu không có nhánh nào.
     """
     if not node:
         return ""

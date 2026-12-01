@@ -1,4 +1,11 @@
-"""Build banner column definitions from datatable config."""
+"""Dựng định nghĩa các cột banner (header) từ cấu hình datatable.json.
+
+Mỗi cột banner là 1 ``BannerColumn`` mang mask boolean respondent + nhãn/ký tự
+dùng cho header và sig test. Module cũng cung cấp các primitive lọc độc lập
+(``get_meta``, ``make_mask``, ``eval_filter``) để ``TableStep.compute()`` dùng
+cho field ``"filter"`` cấp table, và ``nest_banner_with_matrix_rows`` cho
+``banner_matrix``.
+"""
 from __future__ import annotations
 
 import itertools
@@ -9,7 +16,23 @@ import pandas as pd
 # ── Module-level utilities ─────────────────────────────────────────────────────
 
 def _sub_col_for_row(meta: dict | None, row_code: str, fallback: str) -> str:
-    """Resolve the actual df column for a matrix row from sub_questions.rawdata_columns."""
+    """Tìm tên cột df thực tế của 1 row matrix từ ``sub_questions.rawdata_columns``.
+
+    Parameters
+    ----------
+    meta : dict | None
+        Metadata của câu matrix (có ``sub_questions``); None/rỗng → trả fallback.
+    row_code : str
+        Mã row, so khớp (dạng chuỗi) với ``row_index`` của sub-question.
+    fallback : str
+        Tên cột dùng khi không tìm thấy (VD ``"{q}_r{code}"``).
+
+    Returns
+    -------
+    str
+        ``rawdata_columns[0]`` của sub-question khớp; nếu sub-question không có
+        rawdata_columns thì dùng ``label`` của nó; không khớp → ``fallback``.
+    """
     if not meta:
         return fallback
     for sm in meta.get("sub_questions", {}).values():
@@ -20,19 +43,28 @@ def _sub_col_for_row(meta: dict | None, row_code: str, fallback: str) -> str:
 
 
 def _ma_col_map(rawdata_cols: list[str]) -> dict[str, str]:
-    """Map choice_code (str) → binary df column, derived from rawdata_columns.
+    """Map choice_code (str) → cột binary trong df, suy ra từ rawdata_columns.
 
     Example
     -------
     ["S12_1", "S12_2", "S12_9"]  →  {"1": "S12_1", "2": "S12_2", "9": "S12_9"}
 
-    Uses the suffix after the last underscore as the code key. Columns whose
-    suffix is not purely numeric (e.g. open-text ``_o9``) are skipped — with
-    one exception: multiplenumber columns carry a leading ``n`` marker on
-    that suffix (``D5_n1`` → code ``"1"``, see
-    ``_patch_multiplenumber_headers`` in export_parser.py for why) — MA's own
-    plain-digit suffixes never start with ``n``, so both conventions are
-    handled here without any ambiguity between them.
+    Dùng hậu tố sau dấu gạch dưới cuối cùng làm khoá code. Cột có hậu tố không
+    thuần số (VD cột open-text ``_o9``) bị bỏ qua — với 1 ngoại lệ: cột
+    multiplenumber mang tiền tố ``n`` ở hậu tố (``D5_n1`` → code ``"1"``, xem
+    ``_patch_multiplenumber_headers`` trong export_parser.py để biết lý do) —
+    hậu tố số thuần của MA không bao giờ bắt đầu bằng ``n``, nên cả 2 quy ước
+    được xử lý ở đây mà không nhập nhằng.
+
+    Parameters
+    ----------
+    rawdata_cols : list[str]
+        ``rawdata_columns`` của câu hỏi trong metadata.
+
+    Returns
+    -------
+    dict[str, str]
+        ``{code: tên cột}``.
     """
     result: dict[str, str] = {}
     for col in rawdata_cols:
@@ -47,7 +79,18 @@ def _ma_col_map(rawdata_cols: list[str]) -> dict[str, str]:
 
 
 def _letter(i: int) -> str:
-    """0→A, 1→B, …, 25→Z, 26→AA, …"""
+    """Đổi chỉ số cột sang ký tự sig kiểu Excel: 0→A, 1→B, …, 25→Z, 26→AA, …
+
+    Parameters
+    ----------
+    i : int
+        Chỉ số bắt đầu từ 0.
+
+    Returns
+    -------
+    str
+        Ký tự cột viết HOA.
+    """
     letters = []
     n = i + 1
     while n > 0:
@@ -67,7 +110,24 @@ def _letter(i: int) -> str:
 # choices already used this exact filter schema for a per-column scope.
 
 def get_meta(q_ref: str, q_pos_to_meta: dict | None, col_map: dict | None) -> dict:
-    """Return metadata for a question (empty dict if not found)."""
+    """Trả về metadata của 1 câu hỏi (dict rỗng nếu không tìm thấy).
+
+    Tra theo ``q_ref`` trước, rồi theo tên cột đã resolve qua ``col_map``.
+
+    Parameters
+    ----------
+    q_ref : str
+        Mã câu hỏi (label, VD ``"Q1"``).
+    q_pos_to_meta : dict | None
+        Map mã câu hỏi → entry metadata; None/rỗng → trả {}.
+    col_map : dict | None
+        Map mã câu hỏi → tên cột df chính; None = dùng nguyên ``q_ref``.
+
+    Returns
+    -------
+    dict
+        Entry metadata, hoặc {}.
+    """
     if not q_pos_to_meta:
         return {}
     resolved = col_map[q_ref] if col_map and q_ref in col_map else q_ref
@@ -76,12 +136,35 @@ def get_meta(q_ref: str, q_pos_to_meta: dict | None, col_map: dict | None) -> di
 
 def make_mask(df: pd.DataFrame, q_ref: str, value: int | None, values: list | None,
               q_pos_to_meta: dict | None = None, col_map: dict | None = None) -> pd.Series:
-    """Build a respondent mask for one condition (banner group or filter leaf).
+    """Dựng mask respondent cho 1 điều kiện (1 banner group hoặc 1 lá filter).
 
-    Reads rawdata_columns from q_pos_to_meta — no hardcoded column conventions.
+    Đọc rawdata_columns từ q_pos_to_meta — không hardcode quy ước tên cột.
 
-    SA / NUM  : single primary column, equality / isin filter.
-    MA binary : per-choice binary columns from rawdata_columns (value == 1).
+    SA / NUM  : 1 cột chính, lọc bằng phép bằng / isin.
+    MA binary : các cột binary theo từng choice lấy từ rawdata_columns (giá trị == 1).
+
+    Được gọi bởi ``build_banner`` (qua wrapper ``_make_mask``) và ``eval_filter``.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        rawdata.
+    q_ref : str
+        Mã câu hỏi.
+    value : int | None
+        1 code duy nhất; ưu tiên hơn ``values`` khi khác None.
+    values : list | None
+        Danh sách code (OR). MA: chọn ít nhất 1 code; SA: ``isin``.
+    q_pos_to_meta : dict | None, optional
+        Map mã câu hỏi → metadata. Mặc định None (coi như SA, dùng cột resolve).
+    col_map : dict | None, optional
+        Map mã câu hỏi → tên cột df chính. Mặc định None.
+
+    Returns
+    -------
+    pd.Series
+        Mask boolean theo index của df; toàn False nếu không có value/values,
+        cột không tồn tại, hoặc (MA) code không có cột tương ứng.
     """
     meta         = get_meta(q_ref, q_pos_to_meta, col_map)
     atype        = meta.get("answer_type", "SA")
@@ -117,19 +200,47 @@ def make_mask(df: pd.DataFrame, q_ref: str, value: int | None, values: list | No
 
 def eval_filter(df: pd.DataFrame, flt: dict | None,
                 q_pos_to_meta: dict | None = None, col_map: dict | None = None) -> pd.Series:
-    """Evaluate a filter expression to a respondent boolean mask. Recursive,
-    arbitrary nesting depth (a filter's own "and"/"or" children can themselves
-    be "and"/"or" filters).
+    """Đánh giá 1 biểu thức filter thành mask boolean respondent. Đệ quy, lồng
+    sâu tuỳ ý (con "and"/"or" của 1 filter có thể lại là filter "and"/"or").
 
-    Supports:
+    Hỗ trợ:
       {"and": [<filter>, ...]}
       {"or":  [<filter>, ...]}
       {"question": Q, "codes": [c, ...], "op": "any"|"all"}
-      {"question": Q, "range": [lo, hi]}   (numeric, inclusive, null = open)
+      {"question": Q, "range": [lo, hi]}   (số, bao gồm 2 đầu, null = không chặn)
       {"not": <filter>}
 
-    ``None``/``{}`` returns an all-True mask (no filter) — safe to call
-    unconditionally, e.g. ``eval_filter(df, cfg.get("filter"), ...)``.
+    ``None``/``{}`` trả về mask toàn True (không lọc) — an toàn để gọi vô điều
+    kiện, VD ``eval_filter(df, cfg.get("filter"), ...)``.
+
+    Được dùng cho field ``"filter"`` cấp table (``TableStep.compute()``), cho
+    choices của ``_custom_defs``/``custom_ref`` (qua ``build_banner``).
+    ``codes`` được ép sang int. ``op: "all"`` chỉ có tác dụng với câu MA (phải
+    chọn hết các code; thiếu cột của 1 code → toàn False); các trường hợp khác
+    đi qua ``make_mask`` (OR). ``range`` trên cột không tồn tại → toàn False.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        rawdata.
+    flt : dict | None
+        Biểu thức filter theo cú pháp ở trên.
+    q_pos_to_meta : dict | None, optional
+        Map mã câu hỏi → metadata. Mặc định None.
+    col_map : dict | None, optional
+        Map mã câu hỏi → tên cột df chính. Mặc định None.
+
+    Returns
+    -------
+    pd.Series
+        Mask boolean theo index của df.
+
+    Raises
+    ------
+    KeyError
+        Lá filter thiếu key ``"question"``.
+    ValueError
+        Một phần tử ``codes`` không ép được sang int.
     """
     if not flt:
         return pd.Series(True, index=df.index)
@@ -182,7 +293,44 @@ def eval_filter(df: pd.DataFrame, flt: dict | None,
 
 @dataclass
 class BannerColumn:
-    group_label:     str        # e.g. "Q1 x Q2 x Q3" — sig test grouping key
+    """1 cột banner (header) của data table: mask respondent + nhãn + ký tự sig.
+
+    Được sinh bởi ``build_banner`` / ``nest_banner_with_matrix_rows`` và dùng
+    trong ``table_generator`` (tính bảng) và ``sig_test.run_sig`` (sig test).
+
+    Quy tắc hiển thị header:
+    level_labels = []                 → thường: group(5) / detail(6)
+    level_labels = ["A"]              → 2 cấp: group(5) / A(6) / detail(7)
+    level_labels = ["A","B","C","D"]  → 5 cấp: group(5)/A(6)/B(7)/C(8)/D(9)/detail(10)
+
+    Nhóm sig test: các cột được so với nhau trong cùng bucket
+    (group_label, level_labels[0], …, level_labels[-1]).
+
+    Attributes
+    ----------
+    group_label : str
+        VD "Q1 x Q2 x Q3" — khoá nhóm sig test, hiện ở dòng group của header.
+    subgroup_label : str
+        Nhãn lá/chi tiết, luôn hiện ở dòng DETAIL.
+    letter : str
+        Ký tự sig A, B, C … — reset khi cấp ngoài cùng đổi; "" với cột Total chung.
+    mask : pd.Series
+        Mask boolean respondent thuộc cột này.
+    is_total : bool
+        True → cột Total chung, bị loại khỏi sig test. Mặc định False.
+    level_labels : list[str]
+        Nhãn các cấp trung gian giữa group và detail. Mặc định [].
+    matrix_row_code : str | None
+        1 row matrix → paired mode. Mặc định None.
+    matrix_row_codes : list[str] | None
+        Nhiều row → stacked paired mode. Mặc định None.
+    from_total : bool
+        True nếu cột được sinh từ cột Total gốc (``banner_matrix``). Mặc định False.
+    is_group_total : bool
+        Cột lá "Total" do ``show_total`` thêm vào (dùng cho tuỳ chọn
+        ``sig_total``). Mặc định False.
+    """
+    group_label:     str       # e.g. "Q1 x Q2 x Q3" — sig test grouping key
     subgroup_label:  str        # leaf/detail label, always shown in DETAIL row
     letter:          str        # A, B, C … resets when outermost level changes
     mask:            pd.Series
@@ -194,11 +342,18 @@ class BannerColumn:
     is_group_total:   bool             = False  # leaf "Total" added by show_total (sig_total option)
 
     def to_dict(self) -> dict:
-        """Serialisable representation for JSON/preview API.
+        """Dạng serialize được cho JSON/preview API.
 
-        Excludes non-serialisable fields: ``mask`` (pd.Series) and
-        paired-mode fields ``matrix_row_code`` / ``matrix_row_codes``
-        (internal xlsx rendering detail, not needed by consumers).
+        Loại các field không serialize được: ``mask`` (pd.Series) và các field
+        paired-mode ``matrix_row_code`` / ``matrix_row_codes`` (chi tiết render
+        xlsx nội bộ, consumer không cần). Cũng không xuất ``from_total`` /
+        ``is_group_total``.
+
+        Returns
+        -------
+        dict
+            ``{"label", "group_label", "level_labels", "letter", "is_total",
+            "n"}`` với ``n`` = số respondent trong mask (không trọng số).
         """
         return {
             "label":        self.subgroup_label,
@@ -225,38 +380,67 @@ def build_banner(
     q_pos_to_meta: dict[str, dict] | None = None,
     custom_defs: dict[str, list] | None = None,
 ) -> list[BannerColumn]:
-    """Return one BannerColumn per banner subgroup defined in config.
+    """Trả về 1 BannerColumn cho mỗi subgroup banner định nghĩa trong config.
+
+    Được table step gọi cho từng table item. Duyệt ``config["banner"]`` và xử
+    lý từng loại entry theo thứ tự ưu tiên: ``custom_ref`` → Total trần (không
+    ``groups``/``question``/``cross``; bị ẩn nếu có entry nào ``show_total``) →
+    ``cross`` (tích Descartes N chiều) → ``use_matrix_rows`` → ``levels`` /
+    ``show_total`` (lồng nhiều cấp) → ``groups`` thường (1 câu, cross-tab thủ
+    công qua ``conditions``, hoặc Total có điều kiện qua ``"is_total": true``).
+    ``group_label`` = ``"{question} - {label}"`` khi entry có ``question``,
+    ngược lại = ``label``.
 
     Parameters
     ----------
-    col_map
-        Maps question reference (``"Q1"``) → primary df column name.
-        Built by ``_build_lookup_maps``; when ``None`` the reference is used as-is.
-    q_pos_to_meta
-        Maps question reference → full metadata entry dict.
-        Required for correct MA binary handling and choice label look-ups.
+    config : dict
+        Table item trong datatable.json; đọc key ``"banner"``.
+    df : pd.DataFrame
+        rawdata (đã áp filter cấp table nếu có).
+    col_map : dict[str, str] | None, optional
+        Map mã câu hỏi (``"Q1"``) → tên cột df chính. Dựng bởi
+        ``_build_lookup_maps``; khi ``None`` dùng nguyên mã câu hỏi.
+    q_pos_to_meta : dict[str, dict] | None, optional
+        Map mã câu hỏi → entry metadata đầy đủ. Cần để xử lý đúng MA binary và
+        tra nhãn choice.
+    custom_defs : dict[str, list] | None, optional
+        Map tên def trong ``_custom_defs`` → list choices (mỗi choice có
+        ``label`` và ``filter``); dùng cho entry/level ``custom_ref``. None =
+        không có def nào (custom_ref sinh 0 cột).
+
+    Returns
+    -------
+    list[BannerColumn]
+        Các cột banner theo thứ tự hiển thị.
+
+    Raises
+    ------
+    KeyError
+        Entry thiếu key bắt buộc (VD ``label`` của entry/group/choice,
+        ``question`` của entry ``groups`` không có ``conditions``).
     """
 
     def _resolve(q: str) -> str:
-        """Resolve a question reference to its primary df column name."""
+        """Đổi mã câu hỏi q sang tên cột df chính (qua col_map, nếu không có thì giữ nguyên)."""
         return col_map[q] if col_map and q in col_map else q
 
     def _get_meta(q_ref: str) -> dict:
-        """Return metadata for a question (empty dict if not found)."""
+        """Trả về metadata của câu q_ref (dict rỗng nếu không tìm thấy)."""
         return get_meta(q_ref, q_pos_to_meta, col_map)
 
     def _make_mask(q_ref: str, value: int | None, values: list | None) -> pd.Series:
-        """Build respondent mask for one banner group — see module-level make_mask()."""
+        """Dựng mask respondent cho 1 banner group (q_ref, value/values) — xem make_mask() cấp module."""
         return make_mask(df, q_ref, value, values, q_pos_to_meta, col_map)
 
     def _answered_mask(q_ref: str) -> pd.Series:
-        """Return mask of respondents who answered q_ref at all.
+        """Trả về mask các respondent đã trả lời câu q_ref (bất kỳ đáp án nào).
 
-        Used for show_total sub-columns: covers everyone who has any valid response
-        for that question, regardless of which choice they picked.
+        Dùng cho sub-column Total của show_total: gồm mọi người có câu trả lời
+        hợp lệ cho câu đó, bất kể chọn choice nào.
 
-        SA  : primary column is not null.
-        MA  : at least one binary choice column == 1.
+        SA  : cột chính không null.
+        MA  : ít nhất 1 cột binary choice == 1.
+        Cột không tồn tại (không phải MA) → fallback toàn True (mọi respondent).
         """
         meta         = _get_meta(q_ref)
         atype        = meta.get("answer_type", "SA")
@@ -275,7 +459,7 @@ def build_banner(
             return pd.Series(True, index=df.index)   # fallback: all respondents
 
     def _code_label(q_ref: str, code: int) -> str:
-        """Look up the display label for a choice code from metadata."""
+        """Tra nhãn hiển thị của choice code thuộc câu q_ref từ metadata (ưu tiên en, rồi vi; không có → str(code))."""
         meta = _get_meta(q_ref)
         if not meta:
             return str(code)
@@ -283,18 +467,25 @@ def build_banner(
         return langs.get("en") or langs.get("vi") or next(iter(langs.values()), str(code))
 
     def _eval_filter(flt: dict) -> pd.Series:
-        """Evaluate a filter expression to a respondent boolean mask — see
-        module-level eval_filter() (and/or nesting, any/all op)."""
+        """Đánh giá biểu thức filter flt thành mask boolean respondent — xem
+        eval_filter() cấp module (lồng and/or, op any/all)."""
         return eval_filter(df, flt, q_pos_to_meta, col_map)
 
     def _expand_with_levels(entry: dict, group_label: str) -> list[BannerColumn]:
-        """Handle banner entries with ``levels`` (multi-level nesting) or ``show_total``.
+        """Xử lý banner entry có ``levels`` (lồng nhiều cấp) hoặc ``show_total``.
 
-        Mirrors the JS ``buildBannerTree`` / ``buildLevelChildren`` / ``getLeafs``
-        logic from *datatable-editor.html* so that Python and the browser preview
-        produce identical column structures.
+        Phản chiếu logic JS ``buildBannerTree`` / ``buildLevelChildren`` /
+        ``getLeafs`` trong *datatable-editor.html* để Python và preview trên
+        trình duyệt sinh ra cấu trúc cột giống hệt nhau.
 
-        datatable.json format
+        Tham số: ``entry`` = banner entry (dict) trong datatable.json;
+        ``group_label`` = nhãn group đã tính sẵn cho mọi cột sinh ra. Trả về
+        list[BannerColumn]. Ký tự sig đánh liên tục A, B, C… cho toàn entry.
+        Cột Total của show_total cấp 1 dùng mask "đã trả lời câu cấp 1"; Total
+        ở các cấp sau dùng mask của cha. Cấp có ``type: "custom_ref"`` mở rộng
+        theo choices của def tương ứng.
+
+        Định dạng datatable.json
         ---------------------
         ::
 
@@ -314,13 +505,13 @@ def build_banner(
                 ]
             }
 
-        Tree → ``BannerColumn`` mapping
+        Ánh xạ cây → ``BannerColumn``
         --------------------------------
-        * depth 0 (root item label)         → ``group_label``
-        * depth 1 … N-1 (intermediate)      → ``level_labels[0 … N-2]``
-        * depth N (leaf / deepest group)    → ``subgroup_label``
+        * độ sâu 0 (label của item gốc)       → ``group_label``
+        * độ sâu 1 … N-1 (trung gian)         → ``level_labels[0 … N-2]``
+        * độ sâu N (lá / group sâu nhất)      → ``subgroup_label``
 
-        The mask is the intersection of all ancestor group filters.
+        Mask là giao của mọi filter group tổ tiên.
         """
         lv1_q       = entry.get("question", "")
         lv1_groups  = entry.get("groups", [])
@@ -336,6 +527,10 @@ def build_banner(
             path:        list[str],
             leaf_total:  bool = False,
         ) -> None:
+            """Duyệt đệ quy các cấp còn lại (remaining), giao mask cha và thêm BannerColumn ở lá.
+
+            path = nhãn các cấp đã đi qua; leaf_total=True đánh dấu cột lá là Total của show_total.
+            """
             if not remaining:
                 result.append(BannerColumn(
                     group_label    = group_label,
@@ -415,6 +610,10 @@ def build_banner(
                 remaining:   list,
                 path:        list[str],
             ) -> None:
+                """Như _recurse nhưng cho entry custom_ref: duyệt các cấp remaining, thêm cột ở lá.
+
+                Lưu ý: cột "Total" của show_total ở đây KHÔNG được đánh dấu is_group_total.
+                """
                 if not remaining:
                     result_ref.append(BannerColumn(
                         group_label    = group_label,
@@ -614,28 +813,59 @@ def nest_banner_with_matrix_rows(
     col_map: dict | None = None,
     groups: list[dict] | None = None,
 ) -> list[BannerColumn]:
-    """Expand each base banner column into sub-columns — one per matrix row (or group).
+    """Mở rộng mỗi cột banner gốc thành các sub-column — mỗi row matrix (hoặc group) 1 cột.
+
+    Dùng cho ``banner_matrix`` của table item: row matrix (VD brand) thành cấp
+    trong cùng của mọi cột banner. Mask mỗi sub-column = mask cột gốc ∩
+    (respondent có giá trị không null ở cột row đó). Ký tự sig reset A, B, C…
+    trong từng cột gốc. Cột sinh từ Total gốc có ``is_total=False``,
+    ``from_total=True``.
 
     Parameters
     ----------
-    groups
-        Optional explicit group list. Each entry is a dict with:
-          - ``label``     : display label for the column header
-          - ``row_code``  : single row code  (enables paired-matrix stub mode)
-          - ``row_codes`` : list of row codes to union (mask = any row not null;
-                            paired-matrix stub mode is disabled for these columns)
-        When omitted, every row in ``choices_i18n.rows`` becomes its own column.
+    base_columns : list[BannerColumn]
+        Cột banner gốc (kết quả ``build_banner``).
+    matrix_question : str
+        Mã câu matrix dùng làm header (VD ``"Q17"``).
+    df : pd.DataFrame
+        rawdata.
+    q_pos_to_meta : dict | None, optional
+        Map mã câu hỏi → metadata. Không tìm thấy metadata của câu matrix →
+        trả nguyên ``base_columns``. Mặc định None.
+    col_map : dict | None, optional
+        Map mã câu hỏi → tên cột df chính (dùng dựng tên cột fallback
+        ``"{q}_r{code}"``). Mặc định None.
+    groups : list[dict] | None, optional
+        Danh sách group tường minh. Mỗi entry là dict gồm:
+          - ``label``     : nhãn hiển thị trên header cột
+          - ``row_code``  : 1 row code  (bật paired-matrix stub mode)
+          - ``row_codes`` : list row code để hợp (mask = bất kỳ row nào không
+                            null; paired-matrix stub mode bị tắt cho các cột này)
+        Khi bỏ qua, mỗi row trong ``choices_i18n.rows`` thành 1 cột riêng
+        (không có rows → trả nguyên ``base_columns``). Nhãn row ưu tiên ``vi``
+        rồi ``en``.
 
-    Header levels produced
-    ----------------------
-    - Total column  → group / brand        [level_labels=[]]
-    - Other columns → group / sub-group / brand  [level_labels=[sub-group]]
+    Returns
+    -------
+    list[BannerColumn]
+        Các cột đã lồng.
 
-    ``matrix_row_code`` is set only for single-row columns; multi-row (grouped)
-    columns get ``matrix_row_code=None`` and fall back to standard stub expansion.
+    Header levels được sinh ra
+    --------------------------
+    - Cột Total   → group / brand                [level_labels=[]]
+    - Cột khác    → group / sub-group / brand    [level_labels=[sub-group]]
+
+    ``matrix_row_code`` chỉ được set cho cột 1 row; cột nhiều row (group) có
+    ``matrix_row_code=None`` và quay về cách expand stub chuẩn.
+
+    Raises
+    ------
+    KeyError
+        Group trong ``groups`` thiếu ``label``.
     """
 
     def _resolve(q: str) -> str:
+        """Đổi mã câu hỏi q sang tên cột df chính qua col_map (không có thì giữ nguyên)."""
         return col_map[q] if col_map and q in col_map else q
 
     q    = _resolve(matrix_question)

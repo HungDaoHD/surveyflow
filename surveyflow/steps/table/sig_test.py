@@ -1,37 +1,40 @@
-"""Column significance testing for the data table.
+"""Kiểm định ý nghĩa thống kê (sig test) giữa các cột banner của data table.
 
-One engine shared by every sig path in ``table_generator`` (SA vectorised,
-MA / ranking per-code, matrix paired mode, group rows, mean rows).
+Một engine duy nhất dùng chung cho mọi đường tính sig trong ``table_generator``
+(SA dạng vector hoá, MA / ranking theo từng code, matrix paired mode, dòng
+group/net, dòng mean). ``table_generator`` tạo 1 ``SampleFn`` (qua
+``indicator_sampler`` / ``ma_union_sampler`` / ``value_sampler``) rồi gọi
+``run_sig`` để nhận về chuỗi ký tự sig cho từng ô.
 
-Per-sheet options (``datatable.json`` → ``tables[]`` entry with ``show_sig``)
+Tuỳ chọn theo từng sheet (``datatable.json`` → entry ``tables[]`` có ``show_sig``)
 ---------------------------------------------------------------------------
-levels    : [90, 95]          uppercase letter = 95 %, lowercase = 90 %
-method    : "independent"     Welch two-sample t-test (default)
-            "related"         paired t-test — only valid for matrix brand
-                              columns (``banner_matrix`` / horizontal matrix
-                              paired mode); rejected elsewhere
-min_base  : 30                skip a pair when either column has fewer
-                              respondents answering the question
-sig_pairs : [["A","B"], ...]  only test these letter pairs (default: all)
+levels    : [90, 95]          chữ HOA = 95 %, chữ thường = 90 %
+method    : "independent"     Welch t-test 2 mẫu độc lập (mặc định)
+            "related"         paired t-test — chỉ hợp lệ cho cột brand của
+                              matrix (``banner_matrix`` / horizontal matrix
+                              paired mode); ở nơi khác bị từ chối
+min_base  : 30                bỏ qua 1 cặp khi 1 trong 2 cột có ít hơn N
+                              respondent trả lời câu hỏi
+sig_pairs : [["A","B"], ...]  chỉ test các cặp ký tự này (mặc định: mọi cặp)
 p_adjust  : null | "bonferroni" | "holm" | "fdr_bh"
-            family = pairs actually tested on one row within one sig group
-sig_total : "vs_rest"         Total vs X is tested as (Total minus X) vs X
-                              (default)
-            "overlap"         show_total "Total" sub-columns are tested as an
-                              independent column (behaviour before 0.9; the
-                              samples overlap, which understates differences)
-            "none"            show_total columns get no test
-The global Total column (``is_total``) is never tested — it has no letter.
+            họ hiệu chỉnh = các cặp thực sự được test trên 1 dòng trong 1 nhóm sig
+sig_total : "vs_rest"         Total vs X được test như (Total trừ X) vs X
+                              (mặc định)
+            "overlap"         các sub-column "Total" do show_total sinh ra được
+                              test như 1 cột độc lập (hành vi trước 0.9; hai
+                              mẫu chồng nhau nên đánh giá thấp khác biệt)
+            "none"            cột show_total không được test
+Cột Total chung (``is_total``) không bao giờ được test — nó không có ký tự.
 
-n (and the 0/1 proportions) are computed on respondents who ANSWERED the
-question inside the column, the same base the percentage uses.
+n (và tỷ lệ 0/1) được tính trên các respondent ĐÃ TRẢ LỜI câu hỏi bên trong
+cột, cùng base với phần trăm.
 
-Weighted tables (datatable.json ``"weight"``): means/proportions are weighted
-(m = Σwy / Σw) and their variance uses Taylor linearization,
-Var(m) = n/(n-1) · Σ w²(y - m)² / (Σw)², with n = real respondents; the t-test
-is Welch's with Satterthwaite df on those variances. With all weights = 1 this
-is exactly the unweighted Welch test. ``min_base`` always counts real
-respondents (unweighted n).
+Bảng có trọng số (``"weight"`` trong datatable.json): mean/tỷ lệ được tính có
+trọng số (m = Σwy / Σw) và phương sai dùng Taylor linearization,
+Var(m) = n/(n-1) · Σ w²(y - m)² / (Σw)², với n = số respondent thật; t-test là
+Welch với df Satterthwaite trên các phương sai đó. Khi mọi weight = 1 thì đúng
+bằng Welch t-test không trọng số. ``min_base`` luôn đếm respondent thật
+(n không trọng số).
 """
 from __future__ import annotations
 
@@ -57,11 +60,49 @@ SampleFn = Callable[[int, pd.Series], "tuple[np.ndarray, np.ndarray]"]
 
 
 class SigConfigError(ValueError):
-    """Invalid sig-test configuration in datatable.json."""
+    """Cấu hình sig test trong datatable.json không hợp lệ.
+
+    Được raise bởi ``validate_sheet_sig`` và ``adjust_pvalues``; pipeline dừng và
+    báo lỗi cho user (kế thừa ``ValueError``).
+    """
 
 
 @dataclass
 class SigOptions:
+    """Tuỳ chọn sig test đã chuẩn hoá cho 1 table item.
+
+    Tạo bằng ``SigOptions.from_config`` từ dict cấu hình (gộp từ các sheet
+    ``show_sig`` của ``tables[]`` + ``sig_direction`` cấp table), rồi truyền
+    vào ``run_sig`` và ``describe``.
+
+    Attributes
+    ----------
+    enabled : bool
+        True = bật sig test; False → ``run_sig`` trả về chuỗi rỗng cho mọi ô.
+        Mặc định False.
+    levels : tuple
+        Các mức tin cậy, tập con của (90, 95). Mặc định (90, 95).
+    method : str
+        ``"independent"`` (Welch, mặc định) hoặc ``"related"`` (paired t-test
+        cho cột brand của matrix).
+    min_base : int
+        Số respondent thật tối thiểu mỗi cột để test 1 cặp. Mặc định
+        ``DEFAULT_MIN_BASE`` (30).
+    p_adjust : str | None
+        ``None`` / ``"bonferroni"`` / ``"holm"`` / ``"fdr_bh"``. Mặc định None.
+    sig_pairs : list | None
+        Danh sách tuple (ký tự, ký tự) viết HOA được phép test; None = mọi cặp.
+    sig_total : str
+        ``"vs_rest"`` (mặc định) / ``"overlap"`` / ``"none"`` — cách test cột
+        Total do ``show_total`` sinh ra.
+    sig_direction : str
+        ``"rows"`` (mặc định: so các cột trong cùng nhóm banner) hoặc
+        ``"columns"`` (so các nhóm demographic trong cùng 1 brand — dùng cho
+        horizontal matrix).
+    col_letters : dict | None
+        ``{banner_idx: letter}`` ghi đè ký tự cột (dùng ở chế độ
+        ``"columns"``); None = dùng ``BannerColumn.letter``.
+    """
     enabled:       bool = False
     levels:        tuple = (90, 95)
     method:        str = "independent"
@@ -74,6 +115,24 @@ class SigOptions:
 
     @classmethod
     def from_config(cls, cfg: Optional[dict]) -> "SigOptions":
+        """Tạo ``SigOptions`` từ dict cấu hình (không validate).
+
+        Thiếu key nào thì dùng mặc định của field đó; ``sig_pairs`` được chuyển
+        thành list tuple chữ HOA, ``levels`` thành tuple. Việc kiểm tra tính
+        hợp lệ do ``validate_sheet_sig`` làm trước đó.
+
+        Parameters
+        ----------
+        cfg : dict | None
+            Dict có thể chứa ``enabled``, ``levels``, ``method``, ``min_base``,
+            ``p_adjust``, ``sig_pairs``, ``sig_total``, ``sig_direction``,
+            ``col_letters``. None hoặc {} → mọi giá trị mặc định (tắt sig).
+
+        Returns
+        -------
+        SigOptions
+            Đối tượng tuỳ chọn đã chuẩn hoá.
+        """
         cfg = cfg or {}
         pairs = cfg.get("sig_pairs")
         return cls(
@@ -90,20 +149,43 @@ class SigOptions:
 
     @property
     def alpha_high(self) -> Optional[float]:
+        """Ngưỡng alpha cho mức 95 % (0.05) — ký tự HOA; None nếu 95 không có trong ``levels``."""
         return 0.05 if 95 in self.levels else None
 
     @property
     def alpha_low(self) -> Optional[float]:
+        """Ngưỡng alpha cho mức 90 % (0.10) — ký tự thường; None nếu 90 không có trong ``levels``."""
         return 0.10 if 90 in self.levels else None
 
 
 def validate_sheet_sig(sheet: dict, *, paired_mode_available: bool, where: str = "") -> None:
-    """Raise SigConfigError for an invalid sig sheet definition.
+    """Kiểm tra 1 định nghĩa sheet sig; raise SigConfigError nếu không hợp lệ.
 
-    *paired_mode_available* is True when the table uses ``banner_matrix`` or
-    ``matrix_orientation: "horizontal"`` — the only layouts where the same
-    respondents appear in two columns with different data (one per brand),
-    which is what a paired test needs.
+    Được gọi khi đọc ``tables[]`` của từng table item, trước khi tính bảng.
+    Không trả về gì khi hợp lệ.
+
+    Parameters
+    ----------
+    sheet : dict
+        Entry trong ``tables[]`` có ``show_sig``; đọc ``levels`` (mặc định
+        [90, 95]), ``method`` (mặc định "independent"), ``min_base`` (mặc định
+        30), ``p_adjust``, ``sig_total`` (mặc định "vs_rest"), ``sig_pairs``.
+    paired_mode_available : bool
+        True khi table dùng ``banner_matrix`` hoặc
+        ``matrix_orientation: "horizontal"`` — các layout duy nhất mà cùng
+        respondent xuất hiện ở 2 cột với dữ liệu khác nhau (mỗi cột 1 brand),
+        đúng điều kiện paired test cần. Keyword-only.
+    where : str, optional
+        Tiền tố ngữ cảnh cho thông báo lỗi (VD tên table/sheet). Mặc định "".
+
+    Raises
+    ------
+    SigConfigError
+        ``levels`` không phải list con khác rỗng của [90, 95]; ``method`` không
+        hợp lệ, hoặc ``"related"`` khi ``paired_mode_available`` là False;
+        ``min_base`` không phải int >= 2 (bool bị từ chối); ``p_adjust`` /
+        ``sig_total`` ngoài tập cho phép; ``sig_pairs`` không phải list các cặp
+        2 chữ cái HOA khác nhau.
     """
     pfx = f"{where}: " if where else ""
     lv = sheet.get("levels", [90, 95])
@@ -144,7 +226,27 @@ def validate_sheet_sig(sheet: dict, *, paired_mode_available: bool, where: str =
 
 
 def describe(opts: SigOptions, *, paired_mode: bool = False, weight: Optional[str] = None) -> str:
-    """One-line legend written under the sheet title."""
+    """Tạo dòng chú thích sig test (1 dòng) ghi dưới tiêu đề sheet.
+
+    Liệt kê mức tin cậy, phương pháp, min base, và (nếu có) p_adjust,
+    sig_pairs, cách test cột Total.
+
+    Parameters
+    ----------
+    opts : SigOptions
+        Tuỳ chọn sig của table.
+    paired_mode : bool, optional
+        Keyword-only, mặc định False. Hiện không được dùng trong thân hàm —
+        nội dung phương pháp chỉ phụ thuộc ``opts.method``.
+    weight : str | None, optional
+        Tên cột trọng số; có giá trị → thêm "(weighted by …, Taylor
+        linearization)". Mặc định None (bảng không trọng số).
+
+    Returns
+    -------
+    str
+        Chuỗi chú thích, các phần ngăn bởi "    |    ".
+    """
     parts = []
     if 95 in opts.levels:
         parts.append("Uppercase = 95%")
@@ -173,8 +275,23 @@ def describe(opts: SigOptions, *, paired_mode: bool = False, weight: Optional[st
 # ── statistics ────────────────────────────────────────────────────────────────
 
 def welch(a1: np.ndarray, a2: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
-    """Vectorised Welch t-test over K columns. a_j shape (n_j, K).
-    Returns (t, p); p is NaN where the standard error is 0."""
+    """Welch t-test (không trọng số) vector hoá trên K cột cùng lúc.
+
+    Dùng df Welch–Satterthwaite; được ``run_sig`` gọi khi method độc lập và
+    bảng không có trọng số.
+
+    Parameters
+    ----------
+    a1 : np.ndarray, shape (n1, K)
+        Giá trị (0/1 hoặc số) của cột banner 1, mỗi dòng 1 respondent.
+    a2 : np.ndarray, shape (n2, K)
+        Giá trị của cột banner 2.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        (t, p) cho từng cột K; p là NaN (và t = 0) ở cột có standard error = 0.
+    """
     n1, n2 = a1.shape[0], a2.shape[0]
     m1, m2 = a1.mean(0), a2.mean(0)
     v1n = a1.var(0, ddof=1) / n1
@@ -189,8 +306,22 @@ def welch(a1: np.ndarray, a2: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
 
 
 def _taylor_mean_var(a: np.ndarray, w: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
-    """Weighted mean and Taylor-linearised variance of the mean, per column.
-    a shape (n, K), w shape (n,)."""
+    """Mean có trọng số và phương sai Taylor linearization của mean, theo từng cột.
+
+    m = Σwy / Σw ; Var(m) = n/(n-1) · Σ w²(y - m)² / (Σw)².
+
+    Parameters
+    ----------
+    a : np.ndarray, shape (n, K)
+        Giá trị của n respondent trên K dòng thống kê.
+    w : np.ndarray, shape (n,)
+        Trọng số của từng respondent.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        (m, v) — mean và phương sai của mean, mỗi mảng shape (K,).
+    """
     n = a.shape[0]
     sw = w.sum()
     m = (w[:, None] * a).sum(0) / sw
@@ -200,7 +331,27 @@ def _taylor_mean_var(a: np.ndarray, w: np.ndarray) -> "tuple[np.ndarray, np.ndar
 
 def welch_weighted(a1: np.ndarray, w1: np.ndarray,
                    a2: np.ndarray, w2: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
-    """Welch t-test on weighted means (Taylor variance, Satterthwaite df)."""
+    """Welch t-test trên mean có trọng số (phương sai Taylor, df Satterthwaite).
+
+    Được ``run_sig`` gọi khi method độc lập và bảng có trọng số. Với mọi
+    weight = 1 cho kết quả giống ``welch``.
+
+    Parameters
+    ----------
+    a1 : np.ndarray, shape (n1, K)
+        Giá trị của cột banner 1.
+    w1 : np.ndarray, shape (n1,)
+        Trọng số respondent của cột 1.
+    a2 : np.ndarray, shape (n2, K)
+        Giá trị của cột banner 2.
+    w2 : np.ndarray, shape (n2,)
+        Trọng số respondent của cột 2.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        (t, p) cho từng cột K; p là NaN ở cột có standard error = 0.
+    """
     n1, n2 = a1.shape[0], a2.shape[0]
     m1, v1 = _taylor_mean_var(a1, w1)
     m2, v2 = _taylor_mean_var(a2, w2)
@@ -214,7 +365,25 @@ def welch_weighted(a1: np.ndarray, w1: np.ndarray,
 
 
 def paired_weighted(a1: np.ndarray, a2: np.ndarray, w: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
-    """Paired t-test on the weighted mean difference (Taylor variance, df n-1)."""
+    """Paired t-test trên hiệu mean có trọng số (phương sai Taylor, df n-1).
+
+    Được ``run_sig`` gọi ở paired mode (method ``"related"``) khi bảng có
+    trọng số; dòng của a1/a2/w là cùng 1 respondent theo cùng thứ tự.
+
+    Parameters
+    ----------
+    a1 : np.ndarray, shape (n, K)
+        Giá trị của brand/cột 1 cho n respondent chung.
+    a2 : np.ndarray, shape (n, K)
+        Giá trị của brand/cột 2 cho cùng n respondent.
+    w : np.ndarray, shape (n,)
+        Trọng số của các respondent đó.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        (t, p) cho từng cột K; p là NaN ở cột có standard error = 0.
+    """
     n = a1.shape[0]
     m, v = _taylor_mean_var(a1 - a2, w)
     se = np.sqrt(v)
@@ -225,7 +394,22 @@ def paired_weighted(a1: np.ndarray, a2: np.ndarray, w: np.ndarray) -> "tuple[np.
 
 
 def paired(a1: np.ndarray, a2: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
-    """Vectorised paired t-test; rows of a1/a2 are the same respondents."""
+    """Paired t-test (không trọng số) vector hoá; dòng của a1/a2 là cùng respondent.
+
+    Được ``run_sig`` gọi ở paired mode khi bảng không có trọng số. df = n-1.
+
+    Parameters
+    ----------
+    a1 : np.ndarray, shape (n, K)
+        Giá trị của brand/cột 1.
+    a2 : np.ndarray, shape (n, K)
+        Giá trị của brand/cột 2, cùng thứ tự respondent với a1.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        (t, p) cho từng cột K; p là NaN ở cột có standard error = 0.
+    """
     n = a1.shape[0]
     d = a1 - a2
     se = d.std(0, ddof=1) / np.sqrt(n)
@@ -236,8 +420,30 @@ def paired(a1: np.ndarray, a2: np.ndarray) -> "tuple[np.ndarray, np.ndarray]":
 
 
 def adjust_pvalues(p: np.ndarray, method: Optional[str]) -> np.ndarray:
-    """Multiple-comparison adjustment (same results as statsmodels
-    ``multipletests`` for bonferroni / holm / fdr_bh)."""
+    """Hiệu chỉnh p-value cho so sánh bội (kết quả giống ``multipletests`` của
+    statsmodels với bonferroni / holm / fdr_bh).
+
+    ``run_sig`` gọi cho từng dòng k của từng nhóm sig, với họ = các cặp thực sự
+    được test trên dòng đó.
+
+    Parameters
+    ----------
+    p : np.ndarray
+        Mảng p-value thô (1 chiều).
+    method : str | None
+        ``None`` (không hiệu chỉnh), ``"bonferroni"``, ``"holm"`` hoặc
+        ``"fdr_bh"``. Khi None hoặc chỉ có ≤ 1 p-value → trả về bản sao.
+
+    Returns
+    -------
+    np.ndarray
+        p-value đã hiệu chỉnh, cùng thứ tự với ``p``, chặn trên tại 1.0.
+
+    Raises
+    ------
+    SigConfigError
+        ``method`` không thuộc các giá trị trên (khi có > 1 p-value).
+    """
     p = np.asarray(p, dtype=float)
     m = p.size
     if method is None or m <= 1:
@@ -260,6 +466,24 @@ def adjust_pvalues(p: np.ndarray, method: Optional[str]) -> np.ndarray:
 # ── engine ────────────────────────────────────────────────────────────────────
 
 def _group_key(bc, opts: SigOptions) -> Optional[str]:
+    """Trả về khoá nhóm sig của 1 cột banner — chỉ các cột cùng khoá mới được so với nhau.
+
+    Parameters
+    ----------
+    bc : BannerColumn
+        Cột banner cần xếp nhóm.
+    opts : SigOptions
+        Dùng ``opts.sig_direction``: ``"rows"`` → khoá = ``group_label`` +
+        ``level_labels`` (so các cột trong cùng nhóm banner); ``"columns"`` →
+        khoá = matrix row code (hoặc các row code ghép, hoặc
+        ``subgroup_label``) để so các nhóm demographic trong cùng 1 brand.
+
+    Returns
+    -------
+    str | None
+        Khoá nhóm; None (ở chế độ ``"columns"``) cho cột sinh từ Total
+        (``from_total``) → cột đó không được test.
+    """
     if opts.sig_direction == "columns":
         if getattr(bc, "from_total", False):
             return None
@@ -278,11 +502,41 @@ def run_sig(
     eligible: Optional[Callable[[int], bool]] = None,
     paired_test: bool = False,
 ) -> "list[dict[int, str]]":
-    """Compare banner columns pairwise within each sig group.
+    """So sánh từng cặp cột banner trong mỗi nhóm sig và sinh ký tự sig.
 
-    Returns one ``{banner_idx: marks}`` dict per row k (0..n_rows-1) of the
-    sample arrays. The column with the higher value gets the other column's
-    letter.
+    Engine chính, được ``table_generator`` gọi cho mỗi block (SA, MA, group,
+    mean, matrix...). Bỏ qua cột Total chung (``is_total``), cột show_total khi
+    ``sig_total == "none"``, cột không ``eligible`` và cột không có khoá nhóm.
+    Với ``sig_total == "vs_rest"`` (không paired), cặp (Total nhóm, X) được test
+    như (Total trừ X) vs X — mẫu "phần còn lại" không được cache. Cặp bị bỏ khi
+    không có trong ``sig_pairs`` hoặc dưới ``min_base`` (paired: số respondent
+    chung < min_base). p-value được hiệu chỉnh theo ``p_adjust`` trên từng dòng
+    trong từng nhóm. Cột có giá trị cao hơn nhận ký tự của cột kia: HOA nếu
+    p < 0.05 (mức 95), thường nếu p < 0.10 (mức 90). RuntimeWarning của numpy
+    bị tắt trong lúc tính.
+
+    Parameters
+    ----------
+    banner_cols : list[BannerColumn]
+        Danh sách cột banner của table (thứ tự = banner_idx).
+    opts : SigOptions
+        Tuỳ chọn sig; ``opts.enabled`` False → trả về chuỗi rỗng cho mọi ô.
+    sample_fn : SampleFn
+        ``sample_fn(col_index, mask) -> (index, values[n, K], weights[n] | None)``
+        trả về mẫu respondent đã trả lời trong mask (xem các ``*_sampler``).
+    n_rows : int
+        Số dòng thống kê K mà sample_fn trả về (VD số code); 0 → trả về list rỗng.
+    eligible : Callable[[int], bool] | None, optional
+        Keyword-only. Hàm lọc banner_idx được phép test; None (mặc định) = mọi cột.
+    paired_test : bool, optional
+        Keyword-only. True → dùng paired t-test trên respondent chung của 2 cột
+        (method "related" ở paired mode); False (mặc định) → Welch.
+
+    Returns
+    -------
+    list[dict[int, str]]
+        Mỗi dòng k (0..n_rows-1) 1 dict ``{banner_idx: marks}``; marks là chuỗi
+        ký tự đã sort theo chữ cái (không phân biệt hoa/thường), "" nếu không sig.
     """
     n_cols = len(banner_cols)
     out_marks: list[dict[int, list]] = [{i: [] for i in range(n_cols)} for _ in range(n_rows)]
@@ -310,6 +564,7 @@ def run_sig(
     cache: dict[int, tuple] = {}
 
     def _sample(i: int, mask: pd.Series, cache_it: bool):
+        """Gọi sample_fn cho cột i với mask; cache theo i khi cache_it=True (mask gốc của cột)."""
         if cache_it and i in cache:
             return cache[i]
         s = sample_fn(i, mask)
@@ -380,23 +635,66 @@ def run_sig(
 # ── sample builders ───────────────────────────────────────────────────────────
 
 def answered(series: pd.Series) -> pd.Series:
-    """True where the respondent has a value for the question column."""
+    """Mask True ở respondent có giá trị cho cột câu hỏi (không NaN, không chuỗi rỗng).
+
+    Parameters
+    ----------
+    series : pd.Series
+        Cột rawdata của câu hỏi.
+
+    Returns
+    -------
+    pd.Series
+        Mask boolean cùng index.
+    """
     return series.notna() & (series.astype(str).str.strip() != "")
 
 
 def _w_of(weights: Optional[pd.Series], sel: pd.Series) -> Optional[np.ndarray]:
+    """Lấy mảng trọng số float của các respondent được chọn.
+
+    Parameters
+    ----------
+    weights : pd.Series | None
+        Trọng số respondent; None = bảng không trọng số.
+    sel : pd.Series
+        Mask boolean các respondent được chọn.
+
+    Returns
+    -------
+    np.ndarray | None
+        Trọng số của respondent trong ``sel``; None nếu ``weights`` là None.
+    """
     return None if weights is None else weights[sel].to_numpy(dtype=float)
 
 
 def indicator_sampler(col: pd.Series, code_sets: "list[set[float]]",
                       weights: Optional[pd.Series] = None) -> SampleFn:
-    """0/1 samples: row k = 1 when the answer is in code_sets[k].
-    Respondents without an answer are excluded (base = answerers)."""
+    """Tạo SampleFn cho mẫu 0/1: dòng k = 1 khi câu trả lời thuộc code_sets[k].
+
+    Dùng cho sig của câu SA (từng code và group/net). Respondent không trả lời
+    bị loại (base = người trả lời).
+
+    Parameters
+    ----------
+    col : pd.Series
+        Cột rawdata của câu hỏi (giá trị được ép sang số, lỗi → NaN).
+    code_sets : list[set[float]]
+        Mỗi phần tử là tập code của 1 dòng thống kê K (1 code hoặc 1 group).
+    weights : pd.Series | None, optional
+        Trọng số respondent; None (mặc định) = bảng không trọng số.
+
+    Returns
+    -------
+    SampleFn
+        Hàm ``fn(i, mask) -> (index, values[n, K], weights | None)``.
+    """
     num = pd.to_numeric(col, errors="coerce")
     ok = answered(col)
     targets = [np.array(sorted(s), dtype=float) for s in code_sets]
 
     def fn(_i: int, mask: pd.Series):
+        """Trả về (index, mảng 0/1 shape (n, K), trọng số) của người trả lời trong mask; _i bị bỏ qua."""
         sel = mask & ok
         vals = num[sel].to_numpy(dtype=float)
         arr = np.column_stack([np.isin(vals, t) for t in targets]).astype(float) \
@@ -407,23 +705,55 @@ def indicator_sampler(col: pd.Series, code_sets: "list[set[float]]",
 
 def ma_union_sampler(frame: pd.DataFrame, sel_cols: list,
                      weights: Optional[pd.Series] = None) -> SampleFn:
-    """0/1 samples for an MA net row: 1 = any of *sel_cols* == 1.
-    Answered = any column of the question (all of *frame*) is non-NaN."""
+    """Tạo SampleFn cho mẫu 0/1 của 1 dòng net MA: 1 = bất kỳ cột trong *sel_cols* == 1.
+
+    Đếm theo người (không cộng count từng code), nên % net không vượt base.
+    Đã trả lời = có ít nhất 1 cột của câu hỏi (toàn bộ *frame*) không NaN.
+
+    Parameters
+    ----------
+    frame : pd.DataFrame
+        Mọi cột binary của câu MA.
+    sel_cols : list
+        Các cột (code) thuộc nhóm net.
+    weights : pd.Series | None, optional
+        Trọng số respondent; None (mặc định) = bảng không trọng số.
+
+    Returns
+    -------
+    SampleFn
+        Hàm ``fn(i, mask) -> (index, values[n, 1], weights | None)``.
+    """
     num = frame.apply(pd.to_numeric, errors="coerce")
     ok = num.notna().any(axis=1)
     hit = (num[sel_cols] == 1).any(axis=1).astype(float)
 
     def fn(_i: int, mask: pd.Series):
+        """Trả về (index, mảng 0/1 shape (n, 1), trọng số) của người trả lời trong mask; _i bị bỏ qua."""
         sel = mask & ok
         return sel[sel].index.to_numpy(), hit[sel].to_numpy()[:, None], _w_of(weights, sel)
     return fn
 
 
 def value_sampler(values: pd.Series, weights: Optional[pd.Series] = None) -> SampleFn:
-    """Numeric samples (one row) for mean sig; NaN values are excluded."""
+    """Tạo SampleFn cho mẫu số (1 dòng) dùng cho sig của dòng Mean; giá trị NaN bị loại.
+
+    Parameters
+    ----------
+    values : pd.Series
+        Giá trị số của từng respondent (VD factor đã map, hoặc giá trị NUM).
+    weights : pd.Series | None, optional
+        Trọng số respondent; None (mặc định) = bảng không trọng số.
+
+    Returns
+    -------
+    SampleFn
+        Hàm ``fn(i, mask) -> (index, values[n, 1], weights | None)``.
+    """
     ok = values.notna()
 
     def fn(_i: int, mask: pd.Series):
+        """Trả về (index, mảng giá trị shape (n, 1), trọng số) của respondent có giá trị trong mask; _i bị bỏ qua."""
         sel = mask & ok
         return (sel[sel].index.to_numpy(), values[sel].to_numpy(dtype=float)[:, None],
                 _w_of(weights, sel))

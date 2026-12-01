@@ -1,4 +1,9 @@
-"""Pipeline configuration."""
+"""Cấu hình cho 1 lần chạy pipeline SurveyFlow.
+
+Định nghĩa ``PipelineConfig`` — dataclass là API công khai chính để nhân viên khai báo
+input (definition + data), thư mục output, version và các bước tuỳ chọn (quality,
+table, appendix, export, analysis) trước khi gọi ``Pipeline(config).run()``.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -7,34 +12,95 @@ from typing import Any, Optional
 
 @dataclass
 class PipelineConfig:
-    """Configuration for a SurveyFlow pipeline run.
+    """Cấu hình cho 1 lần chạy pipeline SurveyFlow.
 
-    Parameters
+    Tạo 1 instance rồi truyền vào ``Pipeline(config)``; ``Pipeline.run`` đọc các field
+    dưới đây để quyết định chạy step nào. CLI ``surveyflow-run`` (``cli.main``) cũng
+    dựng ``PipelineConfig`` từ các tham số dòng lệnh. Mọi field đều có giá trị mặc
+    định nên chỉ cần khai báo field cần đổi.
+
+    Attributes
     ----------
     definition : dict | None
-        Raw response from get_survey_definition. Required when skip_ingestion=False.
+        Response thô của ``get_survey_definition`` (nội dung ``mcp/definition.json``).
+        Mặc định ``None``. Bắt buộc khi ``skip_ingestion=False`` và khi
+        ``metadata_only=True`` (thiếu → ``Pipeline.run`` raise ``ValueError``).
     rows_pages : list[dict] | None
-        Paginated raw responses from get_survey_rows. Required when skip_ingestion=False.
+        Danh sách các trang response thô của ``get_survey_rows`` (chế độ cũ, file
+        ``rows_page_*.json``). Mặc định ``None``. Khi ``skip_ingestion=False`` cần có
+        ``rows_pages`` HOẶC ``export_df`` (thiếu cả hai → ``ValueError``).
+    export_df : pandas.DataFrame | None
+        DataFrame trả về từ ``parse_export_csv(data_export.csv)`` (chế độ mới,
+        ``prepare_survey_data_file``). Mặc định ``None``. Dùng thay cho ``rows_pages``;
+        nếu có thì IngestionStep ưu tiên chế độ export.
     output_dir : str
-        Base output directory. Version subfolder (vX/) is created inside for datatable.xlsx.
+        Thư mục output gốc của survey (VD ``"output/VN8947"``). Mặc định ``"."``.
+        Bên trong sẽ tạo ``data/`` (nếu ``data_dir`` không set) và thư mục version
+        ``{output_dir}/{version}/`` chứa datatable.xlsx, chart_data.json, slides.pptx,
+        analysis.xlsx, file export.
     data_dir : str | None
-        Directory where rawdata.csv + metadata.json are stored (generated once).
-        Defaults to ``{output_dir}/data``.
+        Thư mục chứa rawdata.csv + metadata.json (sinh 1 lần, dùng lại cho các
+        version sau). Mặc định ``None`` → ``{output_dir}/data``. Cũng là nơi đọc
+        ``derived.json``, ``ft_coded.csv``, ``weights.csv``.
     skip_ingestion : bool
-        When True, skip ingestion and read rawdata/metadata from data_dir.
-        When False (default), run ingestion and write to data_dir.
+        ``True`` → bỏ qua ingestion, đọc rawdata.csv + metadata.json có sẵn trong
+        ``data_dir`` (không có rawdata.csv → ``FileNotFoundError``). ``False`` (mặc
+        định) → chạy ingestion và ghi đè vào ``data_dir``. Dùng ``True`` khi chỉ sửa
+        datatable.json và chạy lại bảng.
+    skip_render : bool
+        ``True`` → chỉ tính toán bảng (``TableStep.compute``), không ghi
+        datatable.xlsx / chart_data.json và không ghi ``rawdata_derived.csv``.
+        Mặc định ``False``. Dùng khi chỉ cần kết quả trong bộ nhớ (VD test, preview).
     profile_status : list[str]
-        Filter rows by task profile status.
-        Allowed: "pending", "approved", "rejected", "screen_out".
-        Default ["approved"]. Empty list = no filter (all statuses).
-    datatable_config : str | dict | None
-        Path to datatable.json  OR  already-parsed dict.
-        When provided the TableStep runs and produces datatable.xlsx in the version folder.
-        When None only rawdata.csv + metadata.json are produced (ingestion only).
+        Lọc respondent theo trạng thái profile khi ingestion. Giá trị hợp lệ:
+        ``"pending"``, ``"approved"``, ``"rejected"``, ``"screen_out"`` (so sánh
+        không phân biệt hoa/thường ở chế độ export). Mặc định
+        ``["approved", "pending"]``. List rỗng ``[]`` = không lọc (giữ mọi trạng
+        thái). Lưu ý: CLI ``surveyflow-run`` có mặc định riêng là ``approved``.
+    datatable_config : str | dict | list | None
+        Đường dẫn tới datatable.json HOẶC nội dung đã parse (dict/list). Mặc định
+        ``None``. Khi có giá trị → chạy TableStep, sinh datatable.xlsx +
+        chart_data.json trong thư mục version. ``None`` → chỉ sinh rawdata.csv +
+        metadata.json (ingestion-only). Đường dẫn không tồn tại → ``FileNotFoundError``.
     version : str | None
-        Version tag for the output folder.
-        - If provided (e.g. "v1", "v2"): datatable.xlsx goes to ``{output_dir}/v1/``
-        - If None: auto-generates a timestamp folder ``{output_dir}/20260408_091623/``
+        Tên thư mục version cho output. Có giá trị (VD ``"v1"``, ``"v2"``) →
+        output vào ``{output_dir}/v1/``. ``None`` (mặc định) → tự sinh thư mục theo
+        timestamp, VD ``{output_dir}/20260408_091623/``.
+    table_indices : list[int] | None
+        Chỉ chạy các table item có index liệt kê trong mảng datatable.json (VD
+        ``[0, 2]`` = chỉ table 0 và 2). Mặc định ``None`` = chạy tất cả table.
+    run_quality : bool
+        ``True`` → chạy QualityStep sau ingestion (kiểm show_condition +
+        contradiction, ghi ``quality/quality_report.json`` +
+        ``quality/flagged_profiles.csv``). Mặc định ``False``.
+    run_appendix : bool
+        ``True`` → chạy AppendixStep sau bước table, sinh ``slides.pptx`` từ
+        chart_data.json (cần ``python-pptx``). Mặc định ``False``. Bị bỏ qua (kèm
+        warning) nếu bước table không sinh chart_data.json.
+    lang : str
+        Ngôn ngữ hiển thị nhãn trong bảng/analysis/export: ``"vi"`` (mặc định),
+        ``"en"``, ... (theo các ngôn ngữ có trong ``*_i18n`` của metadata).
+    metadata_only : bool
+        ``True`` → chỉ parse ``definition`` → ghi metadata.json rồi dừng (không cần
+        rawdata/data_export.csv); nếu rawdata.csv đã có thì annotate thêm
+        ``rawdata_columns``. Mặc định ``False``. Dùng để xem nhanh danh sách câu hỏi
+        trước khi fetch data.
+    derived_config : str | list | None
+        Cấu hình biến phái sinh (derived variables), áp dụng trong bộ nhớ trước
+        bước table/export/analysis. ``None`` (mặc định) → dùng
+        ``{data_dir}/derived.json`` nếu file tồn tại; đường dẫn (str) hoặc list định
+        nghĩa → dùng đúng cấu hình đó.
+    skip_derived : bool
+        ``True`` → bỏ qua hoàn toàn derived.json và ft_coded.csv. Mặc định ``False``.
+    export_data : bool
+        ``True`` → ghi ``data.sav`` + ``data_code.xlsx`` + ``data_label.xlsx`` vào
+        thư mục version (gồm cả biến derived và FT đã code; ``.sav`` cần
+        ``pyreadstat``). Mặc định ``False``.
+    analysis_config : str | list | bool | None
+        Cấu hình phân tích nâng cao → ``{version}/analysis.xlsx``. ``None``/``False``
+        (mặc định) = tắt; đường dẫn (str) hoặc list = dùng cấu hình đó; ``True`` =
+        đọc ``{output_dir}/analysis/analysis.json`` (không tồn tại →
+        ``FileNotFoundError``).
     """
 
     definition:       Optional[dict]       = None

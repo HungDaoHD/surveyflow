@@ -1,4 +1,23 @@
-"""Compute cross-tabulation blocks for the data table."""
+"""Tính các block bảng chéo (cross-tabulation) cho data table.
+
+Module này là "lõi tính toán" của table step: nhận danh sách stub entry (từ
+``datatable.json``), danh sách cột banner đã dựng sẵn (``BannerColumn`` từ
+``banner_builder``), data respondent (``rawdata.csv`` đã lọc theo filter cấp
+table) và ``metadata.json``, rồi trả về danh sách block (``StubBlock`` /
+``RowGroupBlock`` / ``RankingBlock``) chứa các dòng base / % / group / formula /
+NPS / mean / std / ... cho từng cột banner, kèm ký tự sig test.
+
+Hàm public chính là :func:`compute_table` — được ``TableStep`` gọi một lần cho
+mỗi table item trong ``datatable.json``; kết quả sau đó được ghi ra
+``datatable.xlsx`` và ``chart_data.json`` (qua ``to_dict()`` của từng block).
+
+Hỗ trợ các answer type: ``SA``, ``MA``, ``ranking``, ``NUM``, ``multiplenumber``,
+``FT`` (liệt kê giá trị text), ``Matrix_SA`` / ``Matrix_MA`` / ``Matrix_NUM``
+(mở rộng theo từng row, paired mode với ``banner_matrix`` / horizontal), cùng
+các entry đặc biệt ``row_group``, ``custom_ref``, sub-question ``Q_r{n}`` và
+``filter`` cấp stub. Trọng số (weight) được bật ngầm khi df có cột
+``WEIGHT_COL``.
+"""
 from __future__ import annotations
 
 import contextlib
@@ -50,26 +69,54 @@ NUMERIC_TYPES = {"SA", "NUM", "multiplenumber"}
 
 
 def _is_unified_choices(choices_cfg: list[dict]) -> bool:
-    """Return True when the 'choices' array contains at least one group entry
-    (identified by the presence of a ``"codes"`` key with a list value).
+    """Kiểm tra mảng ``choices`` của stub entry có dùng format "unified" hay không.
 
-    When True the renderer iterates the array in order, treating entries with
-    ``"codes"`` as group summaries and entries with ``"code"`` as individual
-    rows.  When False the legacy ``groups`` + individual-``choices`` paths are used.
+    Trả về True khi mảng ``choices`` chứa ít nhất 1 group entry (nhận diện bằng
+    key ``"codes"`` có giá trị là list) hoặc ít nhất 1 entry ``"formula"``.
+
+    Khi True, renderer (:func:`_render_unified_choices_rows`) duyệt mảng theo
+    thứ tự, coi entry có ``"codes"`` là dòng tổng hợp group và entry có
+    ``"code"`` là metadata của từng code riêng lẻ. Khi False thì dùng đường
+    legacy: ``groups`` (cấp stub entry) + ``choices`` dạng từng code
+    (sắp thứ tự/ẩn code qua :func:`_resolve_display_codes`). Được gọi trong mọi
+    nhánh tính ``"percent"`` của :func:`compute_table` / :func:`_compute_row_group`.
+
+    Parameters
+    ----------
+    choices_cfg : list[dict]
+        Giá trị ``"choices"`` của stub entry (có thể rỗng).
+
+    Returns
+    -------
+    bool
+        True nếu là format unified (có group ``"codes"`` hoặc ``"formula"``).
     """
     return any(("codes" in e and isinstance(e.get("codes"), list)) or "formula" in e
                for e in choices_cfg)
 
 
 def _extract_factors_from_choices(choices_cfg: list[dict]) -> dict[str, float]:
-    """Build a factor map {code_str: factor} from per-choice ``"factor"`` fields.
+    """Dựng map factor ``{code_str: factor}`` từ field ``"factor"`` của từng choice.
 
-    This is the ONLY supported way to configure a mean factor -- the legacy
-    top-level ``"factors"`` / ``"mean_factor"`` dict fallbacks were removed
-    (they were a common source of silent mean=0.0 bugs: it was too easy to
-    write a plausible-looking but unrecognized key, e.g. a bare singular
-    ``"factor"``, and get no error at all). Returns an empty dict when no
-    choices carry a ``"factor"`` key.
+    Đây là cách DUY NHẤT được hỗ trợ để cấu hình factor cho mean — các
+    fallback cũ dạng dict cấp top-level ``"factors"`` / ``"mean_factor"`` đã bị
+    bỏ (chúng là nguồn gây bug mean=0.0 âm thầm rất phổ biến: quá dễ viết 1 key
+    trông hợp lý nhưng không được nhận diện, VD ``"factor"`` số ít ở top-level,
+    mà không hề có lỗi nào). Được gọi khi tính mean/std/se/... cho câu SA và
+    sub-question Matrix_SA trong :func:`compute_table`; nếu trả về dict rỗng thì
+    caller ghi warning và cho stat đó = 0.0.
+
+    Parameters
+    ----------
+    choices_cfg : list[dict]
+        Giá trị ``"choices"`` của stub entry; chỉ các entry có cả ``"code"`` lẫn
+        ``"factor"`` được dùng (VD ``{"code": 1, "factor": 5}``).
+
+    Returns
+    -------
+    dict[str, float]
+        Map code (chuỗi) → factor (float). Dict rỗng khi không choice nào có
+        key ``"factor"``.
     """
     return {
         str(e["code"]): float(e["factor"])
@@ -85,17 +132,57 @@ def _render_unified_choices_rows(
     pct_row_fn: "Any",
     grp_row_fn: "Any",
 ) -> "list[StubRow]":
-    """Render percent rows for a unified choices config.
+    """Sinh các dòng percent cho 1 câu theo cấu hình ``choices`` dạng unified.
 
-    Rules:
-    1. ALL individual codes from ``sorted_codes`` are shown first, in sorted
-       order — EXCEPT those marked ``"hidden": true`` via a ``"code"`` entry.
-    2. Group entries (``"codes"`` plural) appear after all individual codes,
-       in the order they are listed in ``choices_cfg``.
-       - ``"type": "netted"`` → group summary row + sub-codes indented below.
-       - Any other type (default ``"combine"``) → group summary row only.
-    3. ``"code"`` (singular) entries carry metadata only (``factor``, ``hidden``);
-       they do NOT change the display position of individual codes.
+    Được mọi nhánh ``"percent"`` của :func:`compute_table` /
+    :func:`_compute_row_group` gọi khi :func:`_is_unified_choices` trả về True.
+    Việc tính count/%/sig cụ thể do 2 callback của caller đảm nhận, hàm này chỉ
+    quyết định thứ tự và dòng nào được hiển thị.
+
+    Quy tắc:
+
+    1. TẤT CẢ code riêng lẻ trong ``sorted_codes`` được hiện trước, theo thứ tự
+       đã sort — TRỪ những code được đánh dấu ``"hidden": true`` qua 1 entry
+       ``"code"``.
+    2. Các group entry (``"codes"`` số nhiều) xuất hiện sau toàn bộ code riêng
+       lẻ, theo đúng thứ tự liệt kê trong ``choices_cfg``. Group bị bỏ qua nếu
+       có ``"hidden": true`` hoặc không còn code nào nằm trong ``avail_codes``.
+
+       - ``"type": "netted"`` → dòng tổng hợp group + các sub-code (dòng % riêng)
+         ngay bên dưới.
+       - Mọi type khác (mặc định ``"combine"``) → chỉ dòng tổng hợp group.
+    3. Entry ``"code"`` (số ít) chỉ mang metadata (``factor``, ``hidden``);
+       chúng KHÔNG thay đổi vị trí hiển thị của code riêng lẻ.
+    4. Entry ``"formula"`` (VD ``"[T2B] - [B2B]"``) giữ đúng vị trí của nó trong
+       ``choices_cfg`` (xen giữa các group), được tính sau cùng bằng
+       :func:`_formula_row`; có thể tham chiếu bất kỳ dòng code/group nào của
+       block và các dòng formula đứng trước nó, bất kể vị trí liệt kê.
+
+    Parameters
+    ----------
+    choices_cfg : list[dict]
+        Mảng ``"choices"`` của stub entry.
+    sorted_codes : list[str]
+        Toàn bộ code (chuỗi) theo thứ tự hiển thị mặc định (SA/MA: sort tăng
+        theo số; NUM: giá trị giảm dần).
+    avail_codes : set[str]
+        Tập code thực sự tồn tại (VD key của ``choices_i18n``); code trong group
+        không có ở đây bị loại khỏi group.
+    pct_row_fn : Callable[[str], StubRow]
+        Callback dựng dòng percent cho 1 code.
+    grp_row_fn : Callable[[list[str], str], StubRow]
+        Callback dựng dòng group từ (danh sách code, label).
+
+    Returns
+    -------
+    list[StubRow]
+        Các dòng percent / group / calc theo thứ tự hiển thị.
+
+    Raises
+    ------
+    ValueError
+        Từ :func:`_formula_row` khi formula tham chiếu dòng không tồn tại hoặc
+        biểu thức không hợp lệ.
     """
     hidden_codes: set[str] = {
         str(e["code"]) for e in choices_cfg
@@ -148,20 +235,29 @@ def _render_unified_choices_rows(
 
 
 def _resolve_display_codes(all_codes: list[str], sc_choices: list[dict]) -> list[str]:
-    """Return codes in display order, with hidden codes excluded.
+    """Trả về danh sách code theo thứ tự hiển thị, đã loại các code bị ẩn.
+
+    Dùng ở đường legacy (``choices`` không phải unified) của các nhánh
+    ``"percent"`` trong :func:`compute_table` / :func:`_compute_row_group`.
+
+    Code được liệt kê trong *sc_choices* được đặt lên đầu (theo thứ tự liệt kê);
+    code không được nhắc tới được nối vào cuối theo thứ tự mặc định ban đầu.
+    Code bị ẩn (``"hidden": true``) bị loại hẳn khỏi kết quả. Entry có code
+    không nằm trong *all_codes* bị bỏ qua.
 
     Parameters
     ----------
-    all_codes
-        All available code strings, pre-sorted in default display order.
-    sc_choices
-        Optional list of ``{"code": int | str, "hidden"?: bool}`` from the stub
-        config's ``"choices"`` key.  When empty / absent → return *all_codes*
-        unchanged (default sort, all visible).
+    all_codes : list[str]
+        Toàn bộ code (chuỗi) có sẵn, đã sort theo thứ tự hiển thị mặc định.
+    sc_choices : list[dict]
+        List tuỳ chọn dạng ``{"code": int | str, "hidden"?: bool}`` lấy từ key
+        ``"choices"`` của stub config. Rỗng / không có → trả về *all_codes*
+        nguyên vẹn (sort mặc định, hiện tất cả).
 
-    Codes listed in *sc_choices* are placed first (in listed order); codes not
-    mentioned are appended at the end in their original default order.
-    Hidden codes (``"hidden": true``) are excluded from the result entirely.
+    Returns
+    -------
+    list[str]
+        Danh sách code cần hiển thị, đúng thứ tự.
     """
     if not sc_choices:
         return list(all_codes)
@@ -181,20 +277,38 @@ def _resolve_display_codes(all_codes: list[str], sc_choices: list[dict]) -> list
 
 
 def _quantile_num_groups(values: pd.Series, n_quantiles: int) -> list[tuple[list[str], str]]:
-    """Split a NUM question's raw values into ``n_quantiles`` bins with ~equal
-    respondent counts each (unlike equal-width bins, which can leave most
-    bins empty for skewed data like income/spending — see group_numeric.py's
-    ``--width`` mode for that case instead).
+    """Chia giá trị thô của 1 câu NUM thành ``n_quantiles`` bin có số respondent
+    xấp xỉ bằng nhau.
 
-    Cut points come from ``values`` as a whole (the question's overall/total
-    distribution) so every banner column is counted against the SAME bin
-    boundaries — matches how T2B/B2B/NPS group codes are fixed once from the
-    scale definition, not recomputed per banner column.
+    Khác với bin đều độ rộng (equal-width) — vốn có thể để trống phần lớn bin
+    với data lệch như thu nhập/chi tiêu (xem mode ``--width`` của
+    group_numeric.py cho trường hợp đó). Được :func:`compute_table` gọi khi stub
+    entry NUM có ``"num_quantile"`` và không có ``choices`` unified (choices thủ
+    công luôn thắng).
 
-    Returns ``[(member_value_strings, label), ...]`` — one entry per
-    non-empty bin, real min/max of the values actually inside used for the
-    label (not pandas' interval edges, which can carry float noise), largest
-    bin last shown as "X+" (matches group_numeric.py's equal-width labels).
+    Điểm cắt lấy từ toàn bộ ``values`` (phân bố tổng/overall của câu hỏi) để mọi
+    cột banner được đếm theo CÙNG ranh giới bin — giống cách code group
+    T2B/B2B/NPS được cố định 1 lần từ định nghĩa thang đo, không tính lại theo
+    từng cột banner. Dùng ``pd.qcut(..., duplicates="drop")`` nên số bin thực tế
+    có thể ít hơn ``n_quantiles`` khi nhiều giá trị trùng.
+
+    Parameters
+    ----------
+    values : pd.Series
+        Giá trị số (đã ``to_numeric`` + ``dropna``) của câu NUM trên toàn bộ
+        respondent của table.
+    n_quantiles : int
+        Số bin mong muốn; < 2 hoặc ``values`` rỗng → trả về list rỗng.
+
+    Returns
+    -------
+    list[tuple[list[str], str]]
+        ``[(member_value_strings, label), ...]`` — mỗi bin không rỗng 1 entry.
+        Label dùng min/max thật của các giá trị nằm trong bin (không dùng mép
+        interval của pandas vì có thể dính nhiễu float), dạng ``"lo-hi"``; bin
+        lớn nhất (cuối) hiện dạng ``"X+"`` (khớp label equal-width của
+        group_numeric.py). Giá trị nguyên được ghi dạng ``"25"`` (không ``.0``).
+        List rỗng nếu ``qcut`` báo ``ValueError``.
     """
     if n_quantiles < 2 or len(values) == 0:
         return []
@@ -226,13 +340,50 @@ def _quantile_num_groups(values: pd.Series, n_quantiles: int) -> list[tuple[list
 # because letters reset to A in every banner group.
 
 def _count_out(v) -> "int | float":
-    """int for real counts, 2-decimal float for weighted counts."""
+    """Chuẩn hoá 1 count để ghi ra JSON: int cho count thật, float 2 chữ số thập
+    phân cho count có trọng số.
+
+    Dùng trong :meth:`StubRow.to_dict`.
+
+    Parameters
+    ----------
+    v : int | float
+        Giá trị count (số người hoặc tổng trọng số).
+
+    Returns
+    -------
+    int | float
+        ``int`` nếu ``v`` là số nguyên, ngược lại ``round(v, 2)``.
+    """
     v = float(v)
     return int(v) if v.is_integer() else round(v, 2)
 
 
 @dataclass
 class StubRow:
+    """1 dòng trong block bảng chéo (base, %, group, formula, NPS, mean, ...).
+
+    Được các hàm tính trong module này tạo ra; ``values``/``counts``/``sig_marks``
+    được key theo INDEX cột banner (int) vì ký tự cột (A, B, C...) reset lại ở
+    mỗi nhóm banner nên không duy nhất.
+
+    Attributes
+    ----------
+    label : str
+        Nhãn hiển thị của dòng (VD nhãn choice, ``"Base"``, ``"T2B"``, ``"Mean"``).
+    row_type : str
+        Loại dòng: ``"base"``, ``"base_weighted"``, ``"percent"``, ``"group"``,
+        ``"calc"`` (formula), ``"nps"``, hoặc tên stat (``"mean"``, ``"std"``,
+        ``"se"``, ``"min"``, ``"q1"``, ``"median"``, ``"q3"``, ``"max"``).
+    counts : dict[int, int]
+        Index cột → count thô (tổng trọng số nếu table có weight; 0 cho dòng stat).
+    values : dict[int, float]
+        Index cột → tỉ lệ (0–1) hoặc giá trị stat.
+    sig_marks : dict[int, str], mặc định ``{}``
+        Index cột → ký tự sig (VD ``"BC"`` / ``"a"``).
+    code : str | None, mặc định None
+        Code choice cho dòng percent; None cho dòng stat/group.
+    """
     label: str
     row_type: str
     counts: dict[int, int]          # col_index → raw count
@@ -241,6 +392,19 @@ class StubRow:
     code: str | None = None         # numeric code for percent rows; None for stat rows
 
     def to_dict(self) -> dict:
+        """Chuyển dòng sang dict để ghi ``chart_data.json``.
+
+        ``values``/``counts``/``sig_marks`` được xuất thành mảng có thứ tự
+        (index 0..N-1, N = index cột lớn nhất trong ``values`` + 1) thay vì
+        dict; cột thiếu được điền 0.0 / 0 / ``""``. ``values`` làm tròn 4 chữ số,
+        ``counts`` chuẩn hoá qua :func:`_count_out`. Key ``"sig_marks"`` chỉ có
+        khi ít nhất 1 cột có ký tự sig.
+
+        Returns
+        -------
+        dict
+            ``{"label", "row_type", "code", "values", "counts"[, "sig_marks"]}``.
+        """
         # Use ordered arrays (index 0..N-1) instead of dicts to eliminate
         # repeated string keys and reduce JSON file size by ~60-70%.
         n   = max((k + 1 for k in self.values), default=0)
@@ -259,12 +423,38 @@ class StubRow:
 
 @dataclass
 class StubBlock:
+    """Block của 1 câu hỏi (hoặc 1 row matrix / 1 vị trí rank) trong bảng.
+
+    Đơn vị output chính của :func:`compute_table`; cũng được lồng bên trong
+    :class:`RowGroupBlock` và :class:`RankingBlock`.
+
+    Attributes
+    ----------
+    question_code : str
+        Mã câu viết hoa (VD ``"Q5"``, ``"Q17_R3"`` cho row matrix, ``"RANK1"``
+        cho vị trí rank, ``"_custom__"`` cho custom_ref).
+    question_label : str
+        Nhãn câu hỏi (``label`` của stub hoặc ``question_i18n`` theo ``lang``).
+    answer_type : str
+        Answer type gốc (``"SA"``, ``"MA"``, ``"Matrix_SA"``, ``"ranking"``,
+        ``"Custom"``...).
+    rows : list[StubRow]
+        Các dòng của block theo thứ tự hiển thị.
+    """
     question_code: str
     question_label: str
     answer_type: str
     rows: list[StubRow]
 
     def to_dict(self) -> dict:
+        """Chuyển block sang dict (``"type": "stub"``) để ghi ``chart_data.json``.
+
+        Returns
+        -------
+        dict
+            ``{"type", "question", "label", "answer_type", "rows"}``, trong đó
+            ``rows`` là list ``StubRow.to_dict()``.
+        """
         return {
             "type":        "stub",
             "question":    self.question_code,
@@ -276,12 +466,32 @@ class StubBlock:
 
 @dataclass
 class RowGroupBlock:
-    """A section grouped by matrix rows (e.g. brands), each containing sub-blocks per question."""
+    """1 section được nhóm theo row matrix (VD theo brand), mỗi section chứa
+    1 sub-block cho từng câu hỏi.
+
+    Sinh ra bởi :func:`_compute_row_group` cho stub entry ``row_group: true``.
+
+    Attributes
+    ----------
+    row_label : str
+        Nhãn row dùng chung (VD tên brand).
+    row_code : str
+        Code row (key trong ``choices_i18n.rows``).
+    sub_blocks : list[StubBlock]
+        1 block cho mỗi câu trong ``items`` của row_group (bỏ câu không có dữ liệu).
+    """
     row_label: str              # e.g. "1. Castrol"
     row_code:  str              # e.g. "1"
     sub_blocks: list[StubBlock]
 
     def to_dict(self) -> dict:
+        """Chuyển section sang dict (``"type": "row_group"``) cho ``chart_data.json``.
+
+        Returns
+        -------
+        dict
+            ``{"type", "row_label", "row_code", "sub_blocks"}``.
+        """
         return {
             "type":       "row_group",
             "row_label":  self.row_label,
@@ -292,10 +502,29 @@ class RowGroupBlock:
 
 @dataclass
 class RankingBlock:
-    """Ranking question — one section per question, sub_blocks per rank position or flat.
+    """Câu ranking — 1 section cho mỗi câu, sub_blocks theo từng vị trí rank
+    hoặc 1 block phẳng.
 
-    mode = "rank_dist"  → sub_blocks[0] = Rank 1, sub_blocks[1] = Rank 2, …
-    mode = "any_rank"   → sub_blocks[0] = flat MA-style (choice ranked at any position)
+    Sinh ra trong nhánh ranking của :func:`compute_table`, theo
+    ``ranking_mode`` của stub entry:
+
+    - mode = ``"rank_dist"`` → sub_blocks[0] = Rank 1, sub_blocks[1] = Rank 2, …
+      (giới hạn bởi ``ranking_top_n``).
+    - mode = ``"any_rank"`` → sub_blocks[0] = block phẳng kiểu MA (choice được
+      xếp hạng ở bất kỳ vị trí nào).
+
+    Attributes
+    ----------
+    question_code : str
+        Mã câu viết hoa.
+    question_label : str
+        Nhãn câu hỏi.
+    answer_type : str
+        Luôn là ``"ranking"``.
+    mode : str
+        ``"rank_dist"`` hoặc ``"any_rank"``.
+    sub_blocks : list[StubBlock]
+        Các block con như mô tả ở trên.
     """
     question_code:  str
     question_label: str
@@ -304,6 +533,13 @@ class RankingBlock:
     sub_blocks:     list[StubBlock]
 
     def to_dict(self) -> dict:
+        """Chuyển câu ranking sang dict (``"type": "ranking"``) cho ``chart_data.json``.
+
+        Returns
+        -------
+        dict
+            ``{"type", "question", "label", "answer_type", "mode", "sub_blocks"}``.
+        """
         return {
             "type":        "ranking",
             "question":    self.question_code,
@@ -328,18 +564,58 @@ _FORCE_UNWEIGHTED: contextvars.ContextVar = contextvars.ContextVar(
 
 
 def _weights(sub: pd.DataFrame) -> "pd.Series | None":
-    """Weights of *sub*'s rows, or None for an unweighted table."""
+    """Lấy trọng số các dòng của *sub*, hoặc None nếu table không có trọng số.
+
+    Mọi helper đếm/thống kê gọi hàm này để quyết định đếm dòng hay cộng trọng
+    số. Trả về None khi df không có cột ``WEIGHT_COL`` hoặc đang ở trong khối
+    :func:`_unweighted` (dùng cho dòng "Unweighted base").
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent (thường là lát cắt theo 1 cột banner).
+
+    Returns
+    -------
+    pd.Series | None
+        Cột ``WEIGHT_COL`` của *sub*, hoặc None.
+    """
     if _FORCE_UNWEIGHTED.get() or WEIGHT_COL not in sub.columns:
         return None
     return sub[WEIGHT_COL]
 
 
 def _is_weighted(df: pd.DataFrame) -> bool:
+    """Kiểm tra table có trọng số không (df có cột ``WEIGHT_COL``).
+
+    Khác :func:`_weights`: không bị ảnh hưởng bởi :func:`_unweighted`. Dùng
+    trong :func:`_bases` / :func:`_base_rows` để quyết định có sinh 2 dòng base.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Data respondent của table.
+
+    Returns
+    -------
+    bool
+        True nếu có cột ``WEIGHT_COL``.
+    """
     return WEIGHT_COL in df.columns
 
 
 @contextlib.contextmanager
 def _unweighted():
+    """Context manager tạm tắt trọng số trong khối ``with``.
+
+    Set context var ``_FORCE_UNWEIGHTED`` = True để :func:`_weights` trả về
+    None, nên mọi helper đếm trả về số respondent thật; reset lại khi thoát
+    khối. Dùng trong :func:`_bases` để tính dòng "Unweighted base".
+
+    Yields
+    ------
+    None
+    """
     tok = _FORCE_UNWEIGHTED.set(True)
     try:
         yield
@@ -348,7 +624,24 @@ def _unweighted():
 
 
 def _wsum(sub: pd.DataFrame, cond: pd.Series) -> "int | float":
-    """Number of rows where *cond* is True — or their weight sum when weighted."""
+    """Đếm số dòng có *cond* = True — hoặc tổng trọng số của chúng khi có weight.
+
+    Helper đếm nền tảng cho mọi count/base trong module. NaN trong *cond* được
+    coi là False.
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent (dùng để lấy trọng số qua :func:`_weights`).
+    cond : pd.Series
+        Mask boolean, index khớp với *sub*.
+
+    Returns
+    -------
+    int | float
+        ``int`` (số dòng) khi không có weight; ``float`` (tổng trọng số) khi có.
+        0 nếu *cond* rỗng.
+    """
     if len(cond) == 0:
         return 0
     cond = cond.fillna(False).astype(bool)
@@ -359,10 +652,26 @@ def _wsum(sub: pd.DataFrame, cond: pd.Series) -> "int | float":
 
 
 def _wdesc(x: pd.Series, sub: pd.DataFrame) -> "tuple[float, float, float]":
-    """(mean, std, standard error) of the numeric values *x* (index aligned to
-    *sub*; NaN dropped). Weighted: mean = Σwx/Σw, std = √(Σw(x-m)²/Σw · n/(n-1)),
-    SE by Taylor linearization √(n/(n-1) · Σw²(x-m)²) / Σw — all reduce to the
-    usual sample formulas when every weight is 1."""
+    """Tính (mean, std, standard error) của các giá trị số *x*.
+
+    Index của *x* khớp với *sub*; NaN bị bỏ. Có trọng số: mean = Σwx/Σw,
+    std = √(Σw(x-m)²/Σw · n/(n-1)), SE theo Taylor linearization
+    √(n/(n-1) · Σw²(x-m)²) / Σw — tất cả quy về công thức mẫu thông thường khi
+    mọi trọng số = 1. Được :func:`_desc_stat` gọi cho mean/std/se.
+
+    Parameters
+    ----------
+    x : pd.Series
+        Giá trị (sẽ được ``to_numeric`` + ``dropna``).
+    sub : pd.DataFrame
+        Tập respondent chứa *x* (để lấy trọng số).
+
+    Returns
+    -------
+    tuple[float, float, float]
+        (mean, std, se). ``(0, 0, 0)`` khi không có giá trị hoặc tổng trọng số
+        ≤ 0; std/se = 0 khi chỉ có 1 giá trị.
+    """
     x = pd.to_numeric(x, errors="coerce").dropna()
     n = len(x)
     if n == 0:
@@ -389,15 +698,30 @@ _QUANTILE_STATS = {"q1": 0.25, "median": 0.5, "q3": 0.75}
 
 
 def _wquantile(x: pd.Series, sub: pd.DataFrame, q: float) -> float:
-    """Quantile of *x* (index aligned to *sub*; NaN dropped).
+    """Tính quantile của *x* (index khớp với *sub*; NaN bị bỏ).
 
-    Unweighted: linear interpolation between order statistics (numpy/pandas
-    default, = Excel QUARTILE.INC). Weighted: weights are rescaled to sum to
-    n (so the result does not depend on the weight scale), each value then
-    occupies a stretch of length w_k on the sorted "expanded" axis, and the
-    same rule is applied at position h = q·(n-1): x at floor(h) and ceil(h),
-    linearly interpolated. With every weight equal this is exactly the
-    unweighted rule. Zero-weight respondents are ignored."""
+    Không trọng số: nội suy tuyến tính giữa các order statistic (mặc định của
+    numpy/pandas, = Excel QUARTILE.INC). Có trọng số: trọng số được scale lại
+    để tổng = n (nên kết quả không phụ thuộc thang trọng số), mỗi giá trị
+    chiếm 1 đoạn dài w_k trên trục "mở rộng" đã sort, rồi áp cùng quy tắc tại vị
+    trí h = q·(n-1): lấy x tại floor(h) và ceil(h), nội suy tuyến tính. Khi mọi
+    trọng số bằng nhau thì đúng bằng quy tắc không trọng số. Respondent có
+    trọng số 0 bị bỏ qua. Được :func:`_desc_stat` gọi cho q1/median/q3.
+
+    Parameters
+    ----------
+    x : pd.Series
+        Giá trị số.
+    sub : pd.DataFrame
+        Tập respondent chứa *x* (để lấy trọng số).
+    q : float
+        Mức quantile trong [0, 1] (VD 0.25, 0.5, 0.75).
+
+    Returns
+    -------
+    float
+        Giá trị quantile; 0.0 khi không có giá trị (hoặc mọi trọng số = 0).
+    """
     x = pd.to_numeric(x, errors="coerce").dropna()
     if len(x) == 0:
         return 0.0
@@ -418,6 +742,7 @@ def _wquantile(x: pd.Series, sub: pd.DataFrame, q: float) -> float:
     cum = np.cumsum(ww * (n / ww.sum()))
 
     def _at(t: float) -> float:          # value at expanded index t (0-based)
+        """Trả về giá trị tại vị trí *t* (0-based) trên trục mở rộng theo trọng số."""
         k = int(np.searchsorted(cum, t, side="right"))
         return float(v[min(k, n - 1)])
 
@@ -428,8 +753,26 @@ def _wquantile(x: pd.Series, sub: pd.DataFrame, q: float) -> float:
 
 
 def _desc_stat(stat: str, x: pd.Series, sub: pd.DataFrame) -> float:
-    """One descriptive stat (mean/std/se/min/max/median/q1/q3) of *x*, rounded
-    to 2 decimals; weighted when *sub* carries weights (min/max stay real)."""
+    """Tính 1 thống kê mô tả của *x*, làm tròn 2 chữ số thập phân.
+
+    Có trọng số khi *sub* mang trọng số (min/max luôn là giá trị thật). Được
+    dùng cho mọi dòng stat (``DESC_STATS``) của SA/NUM/MA/Matrix/multiplenumber.
+
+    Parameters
+    ----------
+    stat : str
+        Một trong ``"mean"``, ``"std"``, ``"se"``, ``"min"``, ``"max"``,
+        ``"median"``, ``"q1"``, ``"q3"``.
+    x : pd.Series
+        Giá trị (sẽ được ``to_numeric`` + ``dropna``).
+    sub : pd.DataFrame
+        Tập respondent chứa *x* (để lấy trọng số).
+
+    Returns
+    -------
+    float
+        Giá trị stat; 0.0 khi không có giá trị nào.
+    """
     x = pd.to_numeric(x, errors="coerce").dropna()
     if len(x) == 0:
         return 0.0
@@ -449,13 +792,34 @@ _FORMULA_REF = re.compile(r"\[([^\[\]]+)\]")
 
 
 def _safe_arith(expr: str) -> float:
-    """Evaluate +, -, *, / and parentheses on numbers only (no names, calls or
-    attributes). Division by zero → 0."""
+    """Tính an toàn 1 biểu thức số học: chỉ cho phép số, +, -, *, / và ngoặc
+    (không tên biến, không gọi hàm, không attribute). Chia cho 0 → 0.
+
+    Dùng bởi :func:`_formula_row` sau khi đã thay các tham chiếu ``[x]`` bằng số.
+
+    Parameters
+    ----------
+    expr : str
+        Biểu thức, VD ``"(0.45) - (0.12)"``.
+
+    Returns
+    -------
+    float
+        Kết quả.
+
+    Raises
+    ------
+    ValueError
+        Khi biểu thức chứa thành phần ngoài số / + - * / / dấu +- đơn / ngoặc.
+    SyntaxError
+        Khi biểu thức không parse được.
+    """
     import ast
     import operator as op
     ops = {ast.Add: op.add, ast.Sub: op.sub, ast.Mult: op.mul, ast.Div: op.truediv}
 
     def ev(node):
+        """Đệ quy tính giá trị 1 node AST; raise ValueError với node không được phép."""
         if isinstance(node, ast.Expression):
             return ev(node.body)
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
@@ -474,11 +838,37 @@ def _safe_arith(expr: str) -> float:
 
 
 def _formula_row(entry: dict, by_label: dict, by_code: dict) -> "StubRow":
-    """Row computed from other rows of the same block, e.g.
-    ``{"label": "T2B - B2B", "formula": "[T2B] - [B2B]"}``. ``[x]`` refers to a
-    row by its label (first match) or, failing that, by its choice code; the
-    formula is applied per banner column to the percentages (values) and,
-    separately, to the counts."""
+    """Dựng 1 dòng tính từ các dòng khác của cùng block (dòng formula, row_type
+    ``"calc"``).
+
+    VD ``{"label": "T2B - B2B", "formula": "[T2B] - [B2B]"}``. ``[x]`` tham chiếu
+    1 dòng theo label (khớp đầu tiên), nếu không có thì theo code choice; formula
+    được áp dụng theo từng cột banner lên tỉ lệ (``values``) và, riêng biệt, lên
+    ``counts``. Dòng formula không có sig. Được gọi từ
+    :func:`_render_unified_choices_rows`.
+
+    Parameters
+    ----------
+    entry : dict
+        Entry trong ``choices``: ``"formula"`` (bắt buộc), ``"label"`` (tuỳ
+        chọn, mặc định = chuỗi formula).
+    by_label : dict
+        Map label → ``StubRow`` của các dòng đã có trong block.
+    by_code : dict
+        Map code (chuỗi) → ``StubRow`` của các dòng percent đã có.
+
+    Returns
+    -------
+    StubRow
+        Dòng ``row_type="calc"``. Tập cột = hợp các index cột của các dòng
+        được tham chiếu (hoặc ``[0]`` nếu không có).
+
+    Raises
+    ------
+    ValueError
+        Khi 1 tham chiếu không khớp label/code nào trong block, hoặc biểu thức
+        không hợp lệ.
+    """
     formula = str(entry["formula"])
     refs = _FORMULA_REF.findall(formula)
     rows = {}
@@ -493,6 +883,7 @@ def _formula_row(entry: dict, by_label: dict, by_code: dict) -> "StubRow":
     cols = sorted({i for r in rows.values() for i in r.values}) or [0]
 
     def _calc(i: int, attr: str) -> float:
+        """Tính formula tại cột *i* trên thuộc tính *attr* (``"values"`` hoặc ``"counts"``)."""
         expr = _FORMULA_REF.sub(
             lambda m: f"({float(getattr(rows[m.group(1)], attr).get(i, 0.0))!r})", formula)
         try:
@@ -508,12 +899,36 @@ def _formula_row(entry: dict, by_label: dict, by_code: dict) -> "StubRow":
 
 
 class _Bases(dict):
-    """{banner_idx: base} (weighted when the table is weighted) plus
-    ``.unweighted`` — the real respondent counts for the "Unweighted base" row."""
+    """Dict ``{banner_idx: base}`` (có trọng số khi table có weight) kèm thuộc
+    tính ``.unweighted`` — số respondent thật cho dòng "Unweighted base".
+
+    Tạo bởi :func:`_bases`, tiêu thụ bởi :func:`_base_rows` và mọi phép chia %.
+    """
     unweighted: dict
 
 
 def _bases(fn, idxs, df: pd.DataFrame) -> _Bases:
+    """Tính base cho từng cột banner, cả bản có trọng số lẫn không trọng số.
+
+    Gọi ``fn(i)`` cho mỗi index; nếu table có trọng số thì gọi lại trong khối
+    :func:`_unweighted` để lấy số người thật, ngược lại ``.unweighted`` = bản
+    sao của chính base. Mọi nhánh câu hỏi trong :func:`compute_table` dùng hàm
+    này để dựng base.
+
+    Parameters
+    ----------
+    fn : Callable[[int], int | float]
+        Hàm tính base cho 1 index cột banner.
+    idxs : Iterable[int]
+        Các index cột banner (thường ``range(len(banner_cols))``).
+    df : pd.DataFrame
+        Data respondent của table (để biết có trọng số không).
+
+    Returns
+    -------
+    _Bases
+        Dict ``{idx: base}`` kèm ``.unweighted``.
+    """
     b = _Bases({i: fn(i) for i in idxs})
     if _is_weighted(df):
         with _unweighted():
@@ -524,9 +939,25 @@ def _bases(fn, idxs, df: pd.DataFrame) -> _Bases:
 
 
 def _base_rows(bases: dict, df: pd.DataFrame) -> "list[StubRow]":
-    """Base row(s) for a block. Unweighted table: one "Base" row. Weighted
-    table: "Unweighted base" (row_type "base" — real respondents, also what
-    chart_data/appendix show as N) + "Weighted base" (row_type "base_weighted")."""
+    """Sinh dòng base cho 1 block.
+
+    Table không trọng số: 1 dòng "Base". Table có trọng số: "Unweighted base"
+    (row_type ``"base"`` — số respondent thật, cũng là N mà chart_data/appendix
+    hiển thị) + "Weighted base" (row_type ``"base_weighted"``). Nếu *bases*
+    không có thuộc tính ``.unweighted`` thì luôn trả 1 dòng "Base".
+
+    Parameters
+    ----------
+    bases : dict
+        Base theo index cột, thường là ``_Bases`` từ :func:`_bases`.
+    df : pd.DataFrame
+        Data respondent của table (để biết có trọng số không).
+
+    Returns
+    -------
+    list[StubRow]
+        1 hoặc 2 dòng base.
+    """
     unw = getattr(bases, "unweighted", None)
     if not _is_weighted(df) or unw is None:
         return [StubRow(label="Base", row_type="base", counts=dict(bases),
@@ -542,11 +973,28 @@ def _base_rows(bases: dict, df: pd.DataFrame) -> "list[StubRow]":
 # ── Significance test ──────────────────────────────────────────────────────────
 
 def _binary_array(sub: pd.DataFrame, col: str, code: str, atype: str) -> np.ndarray:
-    """Return float 0/1 array: 1 if respondent selected *code*, else 0.
+    """Trả về mảng float 0/1: 1 nếu respondent chọn *code*, ngược lại 0.
 
-    All callers now pass individual numeric columns (SA, or binary MA/ranking columns)
-    so we always use numeric equality. The *atype* parameter is kept for signature
-    compatibility but is no longer used for dispatch.
+    Mọi caller giờ đều truyền cột số riêng lẻ (SA, hoặc cột binary MA/ranking)
+    nên luôn so sánh bằng số. Tham số *atype* được giữ để tương thích signature
+    nhưng không còn dùng để phân nhánh. (Ghi chú: hiện không còn chỗ nào trong
+    package gọi hàm này — sig test đã chuyển sang ``sig_test`` samplers.)
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent.
+    col : str
+        Tên cột trong *sub*.
+    code : str
+        Code cần so (được ép ``int``); giá trị không phải số / NaN tính là -1.
+    atype : str
+        Answer type — không dùng.
+
+    Returns
+    -------
+    np.ndarray
+        Mảng float 0.0/1.0, độ dài = số dòng của *sub*.
     """
     return (
         pd.to_numeric(sub[col], errors="coerce").fillna(-1) == int(code)
@@ -561,10 +1009,34 @@ def _compute_sig_marks(
     banner_cols: list[BannerColumn],
     sig_config: dict,
 ) -> dict[int, str]:
-    """Sig marks for one code of one column (MA binary column, ranking
-    position column, ...). Thin wrapper over ``sig_test.run_sig``; see that
-    module for the options (levels, min_base, sig_pairs, p_adjust, sig_total).
-    Base = respondents who answered *col* within each banner column."""
+    """Tính ký tự sig cho 1 code của 1 cột (cột binary MA, cột vị trí ranking, ...).
+
+    Wrapper mỏng quanh :func:`_compute_sig_for_col` / ``sig_test.run_sig``; xem
+    module ``sig_test`` để biết các option (levels, min_base, sig_pairs,
+    p_adjust, sig_total). Base = respondent đã trả lời *col* trong từng cột
+    banner. Với MA, caller truyền cột binary và ``code="1"``.
+
+    Parameters
+    ----------
+    col : str
+        Cột data cần test.
+    code : str
+        Code (giá trị) được coi là "chọn".
+    atype : str
+        Answer type — không ảnh hưởng tính toán (giữ cho tương thích).
+    df : pd.DataFrame
+        Data respondent của table (toàn bộ, không lát cắt).
+    banner_cols : list[BannerColumn]
+        Các cột banner (mask + ký tự sig).
+    sig_config : dict
+        Cấu hình sig của table (đọc qua ``SigOptions.from_config``; ``enabled``
+        False → không có ký tự).
+
+    Returns
+    -------
+    dict[int, str]
+        Index cột banner → ký tự sig (chuỗi rỗng nếu không có).
+    """
     return _compute_sig_for_col(col, [code], df, banner_cols, sig_config)[code]
 
 
@@ -575,10 +1047,30 @@ def _compute_sig_for_col(
     banner_cols: list[BannerColumn],
     sig_config: dict,
 ) -> dict[str, dict[int, str]]:
-    """Sig marks for every code of a single-column question (SA, Matrix_SA
-    sub-question, MA binary column) in one vectorised pass.
+    """Tính ký tự sig cho mọi code của 1 câu 1-cột (SA, sub-question Matrix_SA,
+    cột binary MA) trong 1 lượt vector hoá.
 
-    Returns: {code_str: {banner_idx: mark_str}}
+    Dùng ở các nhánh ``"percent"`` của SA / Matrix_SA / sub-question ref /
+    row_group để tính sig cho tất cả code cùng lúc.
+
+    Parameters
+    ----------
+    col : str
+        Cột data của câu hỏi.
+    codes : list[str]
+        Các code cần test (mỗi code là 1 chỉ báo "giá trị == code").
+    df : pd.DataFrame
+        Data respondent của table.
+    banner_cols : list[BannerColumn]
+        Các cột banner.
+    sig_config : dict
+        Cấu hình sig của table.
+
+    Returns
+    -------
+    dict[str, dict[int, str]]
+        ``{code_str: {banner_idx: mark_str}}``. Khi sig tắt, *codes* rỗng hoặc
+        *col* không có trong df → mọi ký tự là ``""``.
     """
     opts = SigOptions.from_config(sig_config)
     if not opts.enabled or not codes or col not in df.columns:
@@ -595,8 +1087,28 @@ def _compute_sig_group(
     banner_cols: list[BannerColumn],
     sig_config: dict,
 ) -> dict[int, str]:
-    """Sig marks for a group row (T2B/B2B/net) of a single-column SA question:
-    1 = answer is any of *group_codes*."""
+    """Tính ký tự sig cho 1 dòng group (T2B/B2B/net) của câu SA 1-cột.
+
+    Chỉ báo: 1 = câu trả lời thuộc bất kỳ code nào trong *group_codes*.
+
+    Parameters
+    ----------
+    col : str
+        Cột data của câu SA.
+    group_codes : list[str]
+        Các code trong group.
+    df : pd.DataFrame
+        Data respondent của table.
+    banner_cols : list[BannerColumn]
+        Các cột banner.
+    sig_config : dict
+        Cấu hình sig của table.
+
+    Returns
+    -------
+    dict[int, str]
+        Index cột → ký tự sig; ``{}`` khi sig tắt, group rỗng hoặc thiếu cột.
+    """
     opts = SigOptions.from_config(sig_config)
     if not opts.enabled or not group_codes or col not in df.columns:
         return {}
@@ -611,9 +1123,29 @@ def _compute_sig_ma_group(
     banner_cols: list[BannerColumn],
     sig_config: dict,
 ) -> dict[int, str]:
-    """Sig marks for a net/combine row of a binary-format MA question:
-    1 = respondent selected any of *group_codes*; base = respondents with any
-    non-NaN binary column (same as _base_count_ma)."""
+    """Tính ký tự sig cho 1 dòng net/combine của câu MA dạng binary.
+
+    Chỉ báo: 1 = respondent chọn ít nhất 1 code trong *group_codes*; base =
+    respondent có ít nhất 1 cột binary khác NaN (giống :func:`_base_count_ma`).
+
+    Parameters
+    ----------
+    rawdata_cols : list
+        Toàn bộ cột binary của câu MA (``rawdata_columns`` trong metadata).
+    group_codes : list[str]
+        Các code trong group (map sang cột qua ``_ma_col_map``).
+    df : pd.DataFrame
+        Data respondent của table.
+    banner_cols : list[BannerColumn]
+        Các cột banner.
+    sig_config : dict
+        Cấu hình sig của table.
+
+    Returns
+    -------
+    dict[int, str]
+        Index cột → ký tự sig; ``{}`` khi sig tắt hoặc không map được cột nào.
+    """
     opts = SigOptions.from_config(sig_config)
     if not opts.enabled or not group_codes:
         return {}
@@ -631,8 +1163,27 @@ def _compute_sig_mean(
     sig_config: dict,
     df: "pd.DataFrame | None" = None,
 ) -> dict[int, str]:
-    """Sig marks for a mean row. *values* = per-respondent score aligned to
-    df (factor-mapped code for SA, raw value for NUM); NaN = not answered."""
+    """Tính ký tự sig cho dòng mean (t-test trên điểm từng respondent).
+
+    Dùng cho dòng Mean của câu SA (có factor) và NUM trong :func:`compute_table`.
+
+    Parameters
+    ----------
+    values : pd.Series
+        Điểm của từng respondent, index khớp df (code đã map qua factor với SA,
+        giá trị thô với NUM); NaN = không trả lời.
+    banner_cols : list[BannerColumn]
+        Các cột banner.
+    sig_config : dict
+        Cấu hình sig của table.
+    df : pd.DataFrame | None, mặc định None
+        Data respondent, chỉ dùng để lấy trọng số; None → không trọng số.
+
+    Returns
+    -------
+    dict[int, str]
+        Index cột → ký tự sig; ``{}`` khi sig tắt.
+    """
     opts = SigOptions.from_config(sig_config)
     if not opts.enabled:
         return {}
@@ -647,11 +1198,32 @@ def _compute_sig_paired_mode(
     col_fn,       # callable: BannerColumn -> str | None
     sig_config: dict,
 ) -> "dict[str, dict[int, str]]":
-    """Sig test for paired-mode (banner_matrix / matrix_orientation=horizontal)
-    questions: each banner column reads a *different* data column (one per
-    brand), so ``method: "related"`` runs a paired t-test on respondents who
-    answered both brand columns. Only columns with a single matrix_row_code
-    are tested; grouped row_codes columns are skipped.
+    """Sig test cho câu matrix ở paired mode (``banner_matrix`` /
+    ``matrix_orientation: "horizontal"``).
+
+    Mỗi cột banner đọc 1 cột data *khác nhau* (mỗi brand 1 cột), nên
+    ``method: "related"`` chạy paired t-test trên những respondent trả lời cả 2
+    cột brand; các method khác chạy test độc lập. Chỉ test các cột có đúng 1
+    ``matrix_row_code``; cột gộp ``matrix_row_codes`` và cột Total bị bỏ qua
+    (không đủ điều kiện so sánh).
+
+    Parameters
+    ----------
+    codes : list[str]
+        Các code choice cần test.
+    banner_cols : list[BannerColumn]
+        Các cột banner (mang ``matrix_row_code`` / ``matrix_row_codes``).
+    df : pd.DataFrame
+        Data respondent của table.
+    col_fn : Callable[[BannerColumn], str | None]
+        Trả về cột data cho 1 cột banner (None → bỏ qua cột đó).
+    sig_config : dict
+        Cấu hình sig của table (``method``, ``levels``...).
+
+    Returns
+    -------
+    dict[str, dict[int, str]]
+        ``{code: {banner_idx: mark}}``; toàn ``""`` khi sig tắt hoặc *codes* rỗng.
     """
     n_cols = len(banner_cols)
     opts = SigOptions.from_config(sig_config)
@@ -681,14 +1253,42 @@ def _compute_sig_paired_mode(
 # ── New-format helpers ─────────────────────────────────────────────────────────
 
 def _sub_q_col(sub_meta: dict, fallback: str = "") -> str:
-    """Resolve the actual DataFrame column for a matrix sub-question.
-    Stored in rawdata_columns[0]; falls back to label if not set."""
+    """Xác định cột DataFrame thật của 1 sub-question matrix.
+
+    Lấy từ ``rawdata_columns[0]``; nếu không có thì fallback sang ``label``.
+
+    Parameters
+    ----------
+    sub_meta : dict
+        Entry sub-question trong ``sub_questions`` của metadata.
+    fallback : str, mặc định ""
+        Giá trị trả về nếu thiếu cả ``rawdata_columns`` lẫn ``label``.
+
+    Returns
+    -------
+    str
+        Tên cột.
+    """
     rc = sub_meta.get("rawdata_columns", [])
     return rc[0] if rc else sub_meta.get("label", fallback)
 
 
 def _build_row_col_map(q_meta: dict) -> dict[str, str]:
-    """Map row_index (str) → actual df column, built from sub_questions.rawdata_columns."""
+    """Dựng map ``row_index`` (str) → cột df thật, từ ``sub_questions.rawdata_columns``.
+
+    Dùng ở paired mode của :func:`compute_table` để tìm cột cho từng brand row
+    (fallback ``label`` của sub-question nếu thiếu ``rawdata_columns``).
+
+    Parameters
+    ----------
+    q_meta : dict
+        Entry metadata của câu matrix (có ``sub_questions``).
+
+    Returns
+    -------
+    dict[str, str]
+        ``{row_index: column_name}``; sub-question không có ``row_index`` bị bỏ.
+    """
     result: dict[str, str] = {}
     for sm in q_meta.get("sub_questions", {}).values():
         ri = str(sm.get("row_index", ""))
@@ -699,7 +1299,22 @@ def _build_row_col_map(q_meta: dict) -> dict[str, str]:
 
 
 def _base_count_ma(sub: pd.DataFrame, rawdata_cols: list) -> "int | float":
-    """Base for binary-format MA: rows where any binary column is non-NaN."""
+    """Base cho MA dạng binary: số dòng có ít nhất 1 cột binary khác NaN.
+
+    Cũng dùng làm base cho ``multiplenumber`` (mỗi category 1 cột số).
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent (lát cắt 1 cột banner).
+    rawdata_cols : list
+        Các cột binary của câu (cột không có trong *sub* bị bỏ qua).
+
+    Returns
+    -------
+    int | float
+        Số người (hoặc tổng trọng số); 0 nếu không có cột nào.
+    """
     cols = [c for c in rawdata_cols if c in sub.columns]
     if not cols:
         return 0
@@ -707,7 +1322,22 @@ def _base_count_ma(sub: pd.DataFrame, rawdata_cols: list) -> "int | float":
 
 
 def _code_count_ma(sub: pd.DataFrame, rawdata_cols: list, code: str) -> "int | float":
-    """Rows selecting *code* in binary-format MA (column == 1)."""
+    """Đếm số dòng chọn *code* ở MA dạng binary (cột binary của code == 1).
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent.
+    rawdata_cols : list
+        Các cột binary của câu (map code → cột qua ``_ma_col_map``).
+    code : str
+        Code choice.
+
+    Returns
+    -------
+    int | float
+        Số người (hoặc tổng trọng số); 0 nếu không tìm thấy cột.
+    """
     col = _ma_col_map(rawdata_cols).get(code)
     if col is None or col not in sub.columns:
         return 0
@@ -715,9 +1345,26 @@ def _code_count_ma(sub: pd.DataFrame, rawdata_cols: list, code: str) -> "int | f
 
 
 def _code_count_ma_union(sub: pd.DataFrame, rawdata_cols: list, codes: list[str]) -> "int | float":
-    """Respondents selecting ANY of *codes* in binary-format MA (net/combine
-    rows). Counts each respondent once — summing per-code counts would count
-    a respondent who picked 2 codes of the net twice."""
+    """Đếm respondent chọn BẤT KỲ code nào trong *codes* ở MA dạng binary
+    (dùng cho dòng net/combine và NPS của MA).
+
+    Mỗi respondent chỉ được đếm 1 lần — cộng count từng code sẽ đếm 2 lần
+    người chọn 2 code của cùng net.
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent.
+    rawdata_cols : list
+        Các cột binary của câu.
+    codes : list[str]
+        Các code trong net.
+
+    Returns
+    -------
+    int | float
+        Số người (hoặc tổng trọng số); 0 nếu không map được cột nào.
+    """
     cm = _ma_col_map(rawdata_cols)
     cols = [cm[c] for c in codes if c in cm and cm[c] in sub.columns]
     if not cols:
@@ -729,6 +1376,20 @@ def _code_count_ma_union(sub: pd.DataFrame, rawdata_cols: list, codes: list[str]
 # All return a respondent count, or a weight sum on weighted tables (_wsum).
 
 def _base_count(sub: pd.DataFrame, col: str) -> "int | float":
+    """Base cho câu 1-cột: số dòng có giá trị khác NaN và khác chuỗi rỗng.
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent (lát cắt 1 cột banner).
+    col : str
+        Cột data của câu (phải tồn tại trong *sub*).
+
+    Returns
+    -------
+    int | float
+        Số người (hoặc tổng trọng số).
+    """
     s_ = sub[col]
     if len(s_) == 0:
         return 0
@@ -736,11 +1397,43 @@ def _base_count(sub: pd.DataFrame, col: str) -> "int | float":
 
 
 def _code_count_sc(sub: pd.DataFrame, col: str, code: str) -> "int | float":
+    """Đếm số dòng có giá trị cột *col* (ép số) bằng *code* — dùng cho SA 1-cột.
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent.
+    col : str
+        Cột data (phải tồn tại trong *sub*).
+    code : str
+        Code choice (ép ``int``).
+
+    Returns
+    -------
+    int | float
+        Số người (hoặc tổng trọng số).
+    """
     return _wsum(sub, pd.to_numeric(sub[col], errors="coerce") == int(code))
 
 
 def _code_counts_sc_batch(sub: pd.DataFrame, col: str, codes: list[str]) -> "dict[str, int | float]":
-    """Count all SA codes in one value_counts / groupby pass."""
+    """Đếm mọi code SA trong 1 lượt ``value_counts`` (hoặc ``groupby`` cộng
+    trọng số khi có weight).
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent (lát cắt 1 cột banner).
+    col : str
+        Cột data của câu SA.
+    codes : list[str]
+        Các code cần đếm (ép ``int`` khi tra).
+
+    Returns
+    -------
+    dict[str, int | float]
+        ``{code: count}``; toàn 0 nếu *col* không có trong *sub*.
+    """
     if col not in sub.columns:
         return {c: 0 for c in codes}
     num = pd.to_numeric(sub[col], errors="coerce")
@@ -753,7 +1446,23 @@ def _code_counts_sc_batch(sub: pd.DataFrame, col: str, codes: list[str]) -> "dic
 
 
 def _code_counts_ma_batch(sub: pd.DataFrame, rawdata_cols: list, codes: list[str]) -> "dict[str, int | float]":
-    """Count all MA codes in one vectorized sum."""
+    """Đếm mọi code MA (dạng binary) trong 1 phép cộng vector hoá.
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent (lát cắt 1 cột banner).
+    rawdata_cols : list
+        Các cột binary của câu.
+    codes : list[str]
+        Các code cần đếm.
+
+    Returns
+    -------
+    dict[str, int | float]
+        ``{code: count}`` (số dòng có cột binary == 1, hoặc tổng trọng số);
+        code không map được cột → 0.
+    """
     cm = _ma_col_map(rawdata_cols)
     result = {code: 0 for code in codes}
     pairs = [(code, cm[code]) for code in codes if code in cm and cm[code] in sub.columns]
@@ -779,7 +1488,23 @@ def _code_counts_ma_batch(sub: pd.DataFrame, rawdata_cols: list, codes: list[str
 # that rank, or NaN when the respondent did not rank to that depth.
 
 def _base_count_rank_at(sub: pd.DataFrame, rank_cols: list[str], n: int) -> "int | float":
-    """Rows where the respondent gave at least *n* rank positions (col n-1 is non-NaN)."""
+    """Base của vị trí rank *n*: số dòng mà respondent xếp hạng tới ít nhất *n*
+    vị trí (cột thứ n-1 khác NaN).
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent.
+    rank_cols : list[str]
+        Cột theo vị trí rank (``rank_cols[0]`` = Rank 1, ...).
+    n : int
+        Vị trí rank (1-based).
+
+    Returns
+    -------
+    int | float
+        Số người (hoặc tổng trọng số); 0 nếu *n* ngoài phạm vi hoặc thiếu cột.
+    """
     if n < 1 or n > len(rank_cols):
         return 0
     col = rank_cols[n - 1]
@@ -789,7 +1514,24 @@ def _base_count_rank_at(sub: pd.DataFrame, rank_cols: list[str], n: int) -> "int
 
 
 def _code_count_rank_at(sub: pd.DataFrame, rank_cols: list[str], code: str, position: int) -> "int | float":
-    """Rows where the choice at rank *position* (1-based) equals *code*."""
+    """Đếm số dòng có choice ở vị trí rank *position* (1-based) bằng *code*.
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent.
+    rank_cols : list[str]
+        Cột theo vị trí rank.
+    code : str
+        Code choice (ép ``int``).
+    position : int
+        Vị trí rank (1-based).
+
+    Returns
+    -------
+    int | float
+        Số người (hoặc tổng trọng số); 0 nếu *position* ngoài phạm vi hoặc thiếu cột.
+    """
     if position < 1 or position > len(rank_cols):
         return 0
     col = rank_cols[position - 1]
@@ -799,7 +1541,21 @@ def _code_count_rank_at(sub: pd.DataFrame, rank_cols: list[str], code: str, posi
 
 
 def _base_count_rank_any(sub: pd.DataFrame, rank_cols: list[str]) -> "int | float":
-    """Rows where the respondent ranked at least one choice (any rank column non-NaN)."""
+    """Base cho mode ``any_rank``: số dòng mà respondent xếp hạng ít nhất 1 choice
+    (bất kỳ cột rank nào khác NaN).
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent.
+    rank_cols : list[str]
+        Cột theo vị trí rank.
+
+    Returns
+    -------
+    int | float
+        Số người (hoặc tổng trọng số); 0 nếu không có cột nào.
+    """
     cols = [c for c in rank_cols if c in sub.columns]
     if not cols:
         return 0
@@ -807,7 +1563,22 @@ def _base_count_rank_any(sub: pd.DataFrame, rank_cols: list[str]) -> "int | floa
 
 
 def _code_count_rank_any(sub: pd.DataFrame, rank_cols: list[str], code: str) -> "int | float":
-    """Rows where *code* appears at ANY rank position."""
+    """Đếm số dòng có *code* xuất hiện ở BẤT KỲ vị trí rank nào (mỗi người 1 lần).
+
+    Parameters
+    ----------
+    sub : pd.DataFrame
+        Tập respondent.
+    rank_cols : list[str]
+        Cột theo vị trí rank.
+    code : str
+        Code choice (ép ``int``).
+
+    Returns
+    -------
+    int | float
+        Số người (hoặc tổng trọng số); 0 nếu không có cột nào.
+    """
     cols = [c for c in rank_cols if c in sub.columns]
     if not cols:
         return 0
@@ -820,9 +1591,23 @@ def _code_count_rank_any(sub: pd.DataFrame, rank_cols: list[str], code: str) -> 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def _i18n(d: dict, lang: str, fallback: str = "") -> str:
-    """Pick the best label from an i18n dict given a preferred language.
+    """Chọn nhãn phù hợp nhất từ 1 dict i18n theo ngôn ngữ ưu tiên.
 
-    Priority: lang → "en" → "vi" → first available value → fallback
+    Thứ tự ưu tiên: lang → "en" → "vi" → giá trị khác rỗng đầu tiên → fallback.
+
+    Parameters
+    ----------
+    d : dict
+        Dict i18n, VD ``{"vi": "...", "en": "..."}``.
+    lang : str
+        Ngôn ngữ ưu tiên (``"vi"`` / ``"en"``...).
+    fallback : str, mặc định ""
+        Giá trị trả về khi *d* rỗng hoặc mọi giá trị đều rỗng.
+
+    Returns
+    -------
+    str
+        Nhãn đã chọn.
     """
     if not d:
         return fallback
@@ -838,7 +1623,22 @@ def _i18n(d: dict, lang: str, fallback: str = "") -> str:
 
 
 def _choice_label(choices_i18n: dict, code: str, lang: str = "vi") -> str:
-    """Get display label for a choice code in the requested language."""
+    """Lấy nhãn hiển thị của 1 code choice theo ngôn ngữ yêu cầu.
+
+    Parameters
+    ----------
+    choices_i18n : dict
+        Map code → dict i18n (VD ``choices_i18n`` hoặc ``choices_i18n.columns``).
+    code : str
+        Code choice.
+    lang : str, mặc định "vi"
+        Ngôn ngữ ưu tiên (xem :func:`_i18n`).
+
+    Returns
+    -------
+    str
+        Nhãn; chính *code* nếu không tìm thấy entry.
+    """
     entry = choices_i18n.get(str(code), {})
     if not entry:
         return str(code)
@@ -846,16 +1646,46 @@ def _choice_label(choices_i18n: dict, code: str, lang: str = "vi") -> str:
 
 
 def _row_label_text(v: object, lang: str = "vi") -> str:
+    """Chuyển nhãn row matrix (dict i18n hoặc chuỗi) thành text hiển thị.
+
+    Parameters
+    ----------
+    v : object
+        Giá trị trong ``choices_i18n.rows``: dict i18n hoặc giá trị bất kỳ.
+    lang : str, mặc định "vi"
+        Ngôn ngữ ưu tiên khi *v* là dict (xem :func:`_i18n`).
+
+    Returns
+    -------
+    str
+        Nhãn; ``str(v)`` nếu *v* không phải dict.
+    """
     if isinstance(v, dict):
         return _i18n(v, lang)
     return str(v)
 
 
 def _parse_sub_q_ref(q: str, q_pos_to_meta: dict) -> dict | None:
-    """Parse 'Q14_r10' syntax → return sub_question meta dict, or None if not a sub-ref.
+    """Parse cú pháp ``'Q14_r10'`` → trả về dict meta của sub-question, hoặc None
+    nếu không phải sub-ref.
 
-    Rule 3: when a matrix sub-question is referenced directly (e.g. Q14_r10),
-    it behaves as a regular SA/MA question using the parent's columns as choices.
+    Rule 3: khi 1 sub-question matrix được tham chiếu trực tiếp (VD Q14_r10),
+    nó hoạt động như 1 câu SA/MA thường, dùng ``columns`` của câu cha làm
+    choices. Trả về None nếu chuỗi không khớp pattern ``{label}_r{n}``, câu cha
+    không có trong metadata / không phải matrix, hoặc không có sub-question nào
+    có ``row_index == n``.
+
+    Parameters
+    ----------
+    q : str
+        Giá trị ``"question"`` của stub entry.
+    q_pos_to_meta : dict
+        Map label câu → entry metadata.
+
+    Returns
+    -------
+    dict | None
+        Entry sub-question tìm được, hoặc None.
     """
     m = _SUB_Q_RE.match(q)
     if not m:
@@ -872,7 +1702,30 @@ def _parse_sub_q_ref(q: str, q_pos_to_meta: dict) -> dict | None:
 
 
 def _validate_row_group(items: list[dict], q_pos_to_meta: dict) -> dict:
-    """Validate row_group rules 1 & 2. Returns the shared rows dict on success."""
+    """Kiểm tra rule 1 & 2 của row_group; trả về dict rows dùng chung nếu hợp lệ.
+
+    Rule 1: mọi item phải là câu matrix (Matrix_SA / Matrix_MA / Matrix_NUM).
+    Rule 2: mọi item phải có ``choices_i18n.rows`` giống hệt nhau (và không rỗng).
+    Được :func:`_compute_row_group` gọi đầu tiên.
+
+    Parameters
+    ----------
+    items : list[dict]
+        Mảng ``"items"`` của stub entry row_group.
+    q_pos_to_meta : dict
+        Map label câu → entry metadata.
+
+    Returns
+    -------
+    dict
+        ``choices_i18n.rows`` dùng chung (của item đầu tiên).
+
+    Raises
+    ------
+    ValueError
+        Khi ``items`` rỗng, 1 câu không có trong metadata, không phải matrix,
+        không có ``choices_i18n.rows``, hoặc rows khác với item đầu tiên.
+    """
     if not items:
         raise ValueError("row_group requires at least one item in 'items'.")
 
@@ -922,10 +1775,43 @@ def _compute_row_group(
     q_pos_to_meta: dict,
     lang: str = "vi",
 ) -> list[RowGroupBlock]:
-    """Compute blocks for a row_group stub entry.
+    """Tính các block cho 1 stub entry ``row_group: true``.
 
-    Returns one RowGroupBlock per shared row (e.g. one per brand),
-    each containing one StubBlock per question item.
+    Được :func:`compute_table` gọi khi gặp entry ``row_group``. Với mỗi row dùng
+    chung (VD mỗi brand), tính cho từng câu trong ``items`` 1 block con gồm base
+    và percent (hỗ trợ ``choices`` unified / legacy ``groups`` + ``choices``,
+    ``label``, ``stats`` riêng cho từng item). Chỉ các stat ``"base"`` và
+    ``"percent"`` được xử lý ở đây — các stat khác (mean, nps...) trong
+    ``stats`` của item bị bỏ qua. Câu có row không tìm thấy sub-question, hoặc
+    cột SA không có trong df, bị bỏ khỏi section đó.
+
+    Parameters
+    ----------
+    group_cfg : dict
+        Stub entry row_group: ``{"row_group": true, "items": [...]}``; mỗi item
+        có ``"question"`` và tuỳ chọn ``"label"``, ``"stats"`` (mặc định
+        ``["base", "percent"]``), ``"choices"``, ``"groups"``.
+    banner_cols : list[BannerColumn]
+        Các cột banner.
+    df : pd.DataFrame
+        Data respondent của table.
+    sig_config : dict
+        Cấu hình sig của table.
+    q_pos_to_meta : dict
+        Map label câu → entry metadata.
+    lang : str, mặc định "vi"
+        Ngôn ngữ nhãn: ``"vi"`` hoặc ``"en"``.
+
+    Returns
+    -------
+    list[RowGroupBlock]
+        1 ``RowGroupBlock`` cho mỗi row dùng chung có ít nhất 1 block con, mỗi
+        block chứa 1 ``StubBlock`` cho từng câu.
+
+    Raises
+    ------
+    ValueError
+        Từ :func:`_validate_row_group` khi items vi phạm rule row_group.
     """
     items      = group_cfg.get("items", [])
     shared_rows = _validate_row_group(items, q_pos_to_meta)
@@ -996,6 +1882,7 @@ def _compute_row_group(
                     )
 
                     def _rg_pct_row(code: str) -> StubRow:
+                        """Dựng dòng % (kèm sig) cho 1 code của sub-question trong row_group."""
                         cnts_: dict[int, int]   = {i: _batch[i].get(code, 0) for i in range(nb)}
                         pcts_: dict[int, float] = {i: cnts_[i] / sub_bases[i] if sub_bases[i] else 0.0 for i in range(nb)}
                         if is_sub_ma:
@@ -1006,6 +1893,7 @@ def _compute_row_group(
                         return StubRow(label=_choice_label(col_choices, code, lang), row_type="percent", counts=cnts_, values=pcts_, sig_marks=sig_, code=code)
 
                     def _rg_grp_row(grp_codes: list[str], label: str) -> StubRow:
+                        """Dựng dòng group (net, MA đếm union) kèm sig từ *grp_codes* với nhãn *label*."""
                         if is_sub_ma:
                             g_cnts: dict[int, int] = {i: _code_count_ma_union(sub_dfs[i], sub_raw_cols, grp_codes) for i in range(nb)}
                             g_sig = _compute_sig_ma_group(sub_raw_cols, grp_codes, df, banner_cols, sig_config)
@@ -1061,44 +1949,110 @@ def compute_table(
     custom_defs: dict[str, list] | None = None,
     lang: str = "vi",
 ) -> list[StubBlock | RowGroupBlock | RankingBlock]:
-    """Compute cross-tabulation blocks.
+    """Tính toàn bộ block bảng chéo cho 1 table item.
+
+    Hàm public chính của module — ``TableStep`` gọi 1 lần cho mỗi table item
+    trong ``datatable.json`` (sau khi đã áp filter cấp table, dựng banner và
+    ``sig_config``). Duyệt ``stub_configs`` theo đúng thứ tự và, tuỳ loại entry,
+    sinh block:
+
+    - entry có ``"filter"`` → chạy lại đệ quy chính entry đó trên tập respondent
+      đã lọc (mask banner thu hẹp tương ứng), nên base/%/stat/sig đều theo tập
+      đã lọc; ``"filter_label"`` (nếu có) được nối vào label: ``"... (Base: X)"``.
+    - ``"row_group": true`` → :func:`_compute_row_group`.
+    - ``"type": "custom_ref"`` → 1 block ``"_custom__"`` với mỗi choice của
+      ``custom_defs[ref]`` là 1 dòng % (base = mọi respondent của cột banner;
+      không có sig).
+    - ``"question"`` dạng ``Q_r{n}`` → sub-question matrix như câu SA/MA phẳng.
+    - Câu matrix khi banner ở paired mode (``banner_matrix`` / horizontal) →
+      1 block duy nhất, mỗi cột banner đọc cột của brand tương ứng.
+    - Câu matrix thường → 1 block cho mỗi sub-question (row), hỗ trợ percent,
+      NPS và DESC_STATS (Matrix_SA cần ``factor``; Matrix_MA mean = số cột chọn
+      trung bình).
+    - ``ranking`` → :class:`RankingBlock` theo ``ranking_mode`` (``"rank_dist"``
+      mặc định, giới hạn ``ranking_top_n``; hoặc ``"any_rank"``).
+    - ``FT`` → mỗi giá trị text khác rỗng 1 dòng % (sort chữ cái, không sig).
+    - ``multiplenumber`` → % có nhập theo từng category; ``mean`` dùng base cả
+      câu làm mẫu số chung (category thiếu = 0) nên tổng mean các category bằng
+      tổng của câu constant-sum; std/se/min/max dùng tập giá trị đã nhập của
+      riêng category.
+    - SA / MA / NUM → base, percent (unified choices hoặc legacy groups; NUM
+      có thể group bằng ``choices`` hoặc ``num_quantile``), NPS, DESC_STATS
+      (SA bắt buộc ``factor``, thiếu → warning + dòng 0.0; MA mean = số code
+      chọn trung bình), sig cho %/group/mean.
+
+    Stat được xuất theo thứ tự cố định ``DEFAULT_STATS_ORDER`` (trừ FT, theo
+    thứ tự ``stats`` của entry). Entry thiếu ``"question"``, câu không có trong
+    metadata, hoặc cột không có trong df bị bỏ qua (có log với vài trường hợp).
 
     Parameters
     ----------
-    lang
-        Display language for question / choice labels (default ``"vi"``).
-        Passed through to :func:`_choice_label` and :func:`_row_label_text`.
-    col_map
-        Maps ``q{pos}`` reference → actual df column name (label).
-    q_pos_to_meta
-        Maps ``q{pos}`` reference → metadata entry dict.
-    custom_defs
-        Reusable filter-group definitions from ``_custom_defs`` array items.
-        Keys are group labels; values are lists of choice dicts
+    stub_configs : list[dict]
+        Mảng ``"stub"`` của table item trong ``datatable.json``.
+    banner_cols : list[BannerColumn]
+        Các cột banner đã dựng (mask boolean khớp index *df*, ký tự sig,
+        ``is_total``, ``matrix_row_code(s)`` ở paired mode).
+    df : pd.DataFrame
+        Data respondent của bảng (đã lọc theo filter cấp table); có cột
+        ``WEIGHT_COL`` nếu table có trọng số.
+    metadata : dict
+        Nội dung ``metadata.json``. Hiện không được đọc trực tiếp trong hàm,
+        chỉ truyền tiếp khi gọi đệ quy cho stub ``filter``.
+    sig_config : dict
+        Cấu hình sig của table item (do ``TableStep`` dựng từ ``tables[]``;
+        ``enabled`` False → không có ký tự sig).
+    col_map : dict[str, str] | None, mặc định None
+        Map tham chiếu câu (label/``q{pos}``) → tên cột thật trong df. None →
+        dùng chính tham chiếu làm tên cột.
+    q_pos_to_meta : dict[str, dict] | None, mặc định None
+        Map tham chiếu câu (label/``q{pos}``) → entry metadata. None → mọi câu
+        thường bị bỏ qua (không tìm được meta).
+    tag : str, mặc định ""
+        Tiền tố cho log tiến độ (VD ``"[1/3] General"``).
+    custom_defs : dict[str, list] | None, mặc định None
+        Định nghĩa filter-group dùng lại được từ các item ``_custom_defs``. Key là
+        label group; value là list choice dict
         ``{"code": int, "label": str, "filter": {...}}``.
+    lang : str, mặc định "vi"
+        Ngôn ngữ hiển thị cho nhãn câu hỏi / choice: ``"vi"`` hoặc ``"en"``.
+        Được truyền tới :func:`_choice_label` và :func:`_row_label_text`.
+
+    Returns
+    -------
+    list[StubBlock | RowGroupBlock | RankingBlock]
+        Các block theo thứ tự stub.
+
+    Raises
+    ------
+    ValueError
+        Khi row_group không hợp lệ (:func:`_validate_row_group`) hoặc formula
+        trong ``choices`` sai (:func:`_formula_row`).
     """
 
     def _resolve(q: str) -> str:
+        """Đổi tham chiếu câu *q* thành tên cột df qua ``col_map`` (không có thì giữ nguyên)."""
         return col_map[q] if col_map and q in col_map else q
 
     def _get_meta(q: str) -> dict | None:
+        """Tra entry metadata của câu *q* trong ``q_pos_to_meta`` (None nếu không có)."""
         return q_pos_to_meta.get(q) if q_pos_to_meta else None
 
     def _clabel(choices: dict, code: str) -> str:
-        """Language-aware choice label."""
+        """Nhãn choice theo ``lang`` của bảng (bọc :func:`_choice_label`)."""
         return _choice_label(choices, code, lang)
 
     def _rlabel(v: object) -> str:
-        """Language-aware row label."""
+        """Nhãn row matrix theo ``lang`` của bảng (bọc :func:`_row_label_text`)."""
         return _row_label_text(v, lang)
 
     def _qlabel_from_meta(q_meta: dict, fallback: str = "") -> str:
-        """Language-aware question label from question_i18n."""
+        """Nhãn câu hỏi theo ``lang`` từ ``question_i18n``; fallback ``label`` rồi *fallback*."""
         qi = q_meta.get("question_i18n", {})
         return _i18n(qi, lang) or q_meta.get("label", fallback) or fallback
 
     def _eval_filter_stub(flt: dict) -> pd.Series:
-        """Recursively evaluate a _custom_defs filter against the full df."""
+        """Đệ quy tính 1 filter ``_custom_defs`` (``and``/``or``/leaf, hỗ trợ ``negate``
+        và ``op`` cho MA) trên toàn bộ df; trả về mask boolean."""
         if not flt:
             return pd.Series(True, index=df.index)
         if "and" in flt:
@@ -1292,6 +2246,7 @@ def compute_table(
                     )
 
                     def _sr_pct_row(code: str) -> StubRow:
+                        """Dựng dòng % (kèm sig) cho 1 code của sub-question ref ``Q_r{n}``."""
                         cnts_: dict[int, int]   = {i: _batch[i].get(code, 0) for i in range(n)}
                         pcts_: dict[int, float] = {i: cnts_[i] / sub_bases[i] if sub_bases[i] else 0.0 for i in range(n)}
                         if is_sub_ma:
@@ -1302,6 +2257,7 @@ def compute_table(
                         return StubRow(label=_clabel(col_choices, code), row_type="percent", counts=cnts_, values=pcts_, sig_marks=sig_, code=code)
 
                     def _sr_grp_row(grp_codes: list[str], label: str) -> StubRow:
+                        """Dựng dòng group (MA đếm union) kèm sig cho sub-question ref ``Q_r{n}``."""
                         if is_sub_ma:
                             g_cnts: dict[int, int] = {i: _code_count_ma_union(sub_dfs[i], sub_raw_cols, grp_codes) for i in range(n)}
                             g_sig = _compute_sig_ma_group(sub_raw_cols, grp_codes, df, banner_cols, sig_config)
@@ -1374,10 +2330,11 @@ def compute_table(
             row_col_map = _build_row_col_map(q_meta)
 
             def _paired_col(rc: str) -> str:
-                """Resolve actual df column for a single matrix row code."""
+                """Xác định cột df thật cho 1 row code matrix (fallback ``{q_col}_r{rc}``)."""
                 return row_col_map.get(rc) or f"{q_col}_r{rc}"
 
             def _paired_base(sub_df, rc: str) -> int:
+                """Base của row *rc* trong *sub_df* (MA: theo cột binary của sub-question; SA: cột row)."""
                 sm = next((s for s in q_meta.get("sub_questions", {}).values()
                            if str(s.get("row_index", "")) == rc), None)
                 if sub_atype == "MA" and sm:
@@ -1386,6 +2343,7 @@ def compute_table(
                 return _base_count(sub_df, col) if col in sub_df.columns else 0
 
             def _paired_cnt(sub_df, rc: str, code: str) -> int:
+                """Đếm respondent chọn *code* ở row *rc* trong *sub_df*."""
                 sm = next((s for s in q_meta.get("sub_questions", {}).values()
                            if str(s.get("row_index", "")) == rc), None)
                 if sub_atype == "MA" and sm:
@@ -1394,8 +2352,8 @@ def compute_table(
                 return _code_count_sc(sub_df, col, code) if col in sub_df.columns else 0
 
             def _paired_grp_cnt(sub_df, rc: str, codes: list[str]) -> int:
-                """Net/combine count for one matrix row: MA counts each
-                respondent once (union); SA codes are mutually exclusive."""
+                """Count net/combine cho 1 row matrix: MA đếm mỗi respondent
+                1 lần (union); SA thì các code loại trừ nhau nên cộng thẳng."""
                 sm = next((s for s in q_meta.get("sub_questions", {}).values()
                            if str(s.get("row_index", "")) == rc), None)
                 if sub_atype == "MA" and sm:
@@ -1403,6 +2361,7 @@ def compute_table(
                 return sum(_paired_cnt(sub_df, rc, c) for c in codes)
 
             def _paired_base_at(i: int):
+                """Base của cột banner *i*: 1 row → base row đó; nhóm row → cộng dồn base; khác → 0."""
                 bc = banner_cols[i]
                 if bc.matrix_row_code is not None:
                     return _paired_base(sub_dfs[i], bc.matrix_row_code)
@@ -1424,12 +2383,14 @@ def compute_table(
 
                     # Sig test for paired mode: each bc reads a different column.
                     def _p_col_fn(bc) -> str | None:
+                        """Cột data cho cột banner *bc* khi test sig (None nếu không phải 1 row đơn)."""
                         if bc.matrix_row_code is None:
                             return None
                         return row_col_map.get(bc.matrix_row_code) or f"{q_col}_r{bc.matrix_row_code}"
                     _p_sigs = _compute_sig_paired_mode(_p_scodes, banner_cols, df, _p_col_fn, sig_config)
 
                     def _p_cnt_for_code(code: str) -> dict[int, int]:
+                        """Count của *code* cho mọi cột banner (nhóm row → cộng dồn các row)."""
                         _cnts: dict[int, int] = {}
                         for _i, _bc in enumerate(banner_cols):
                             if _bc.matrix_row_code is not None:
@@ -1441,12 +2402,14 @@ def compute_table(
                         return _cnts
 
                     def _p_pct_row(code: str) -> StubRow:
+                        """Dựng dòng % (kèm sig paired mode) cho 1 code."""
                         cnts_ = _p_cnt_for_code(code)
                         pcts_ = {i: cnts_[i] / paired_bases[i] if paired_bases[i] else 0.0 for i in range(n)}
                         sig_  = _p_sigs.get(code, {})
                         return StubRow(label=_clabel(col_choices, code), row_type="percent", counts=cnts_, values=pcts_, sig_marks=sig_, code=code)
 
                     def _p_grp_row(grp_codes: list[str], label: str) -> StubRow:
+                        """Dựng dòng group ở paired mode (không có sig) từ *grp_codes* với nhãn *label*."""
                         g_cnts: dict[int, int] = {}
                         for _i, _bc in enumerate(banner_cols):
                             if _bc.matrix_row_code is not None:
@@ -1520,6 +2483,7 @@ def compute_table(
                         )
 
                         def _mx_pct_row(code: str) -> StubRow:
+                            """Dựng dòng % (kèm sig) cho 1 code của 1 sub-question matrix."""
                             cnts_: dict[int, int]   = {i: _batch[i].get(code, 0) for i in range(n)}
                             pcts_: dict[int, float] = {i: cnts_[i] / sub_bases[i] if sub_bases[i] else 0.0 for i in range(n)}
                             if is_sub_ma:
@@ -1530,6 +2494,7 @@ def compute_table(
                             return StubRow(label=_clabel(col_choices, code), row_type="percent", counts=cnts_, values=pcts_, sig_marks=sig_, code=code)
 
                         def _mx_grp_row(grp_codes: list[str], label: str) -> StubRow:
+                            """Dựng dòng group (MA đếm union) kèm sig cho 1 sub-question matrix."""
                             if is_sub_ma:
                                 g_cnts: dict[int, int] = {i: _code_count_ma_union(sub_dfs[i], sub_raw_cols, grp_codes) for i in range(n)}
                                 g_sig = _compute_sig_ma_group(sub_raw_cols, grp_codes, df, banner_cols, sig_config)
@@ -1903,7 +2868,7 @@ def compute_table(
             continue
 
         def _sig_for_code(code: str) -> dict:
-            """Sig marks for a code, routing to the correct column."""
+            """Ký tự sig cho 1 code, định tuyến đúng cột (MA: cột binary của code; khác: ``q_col``)."""
             if is_ma:
                 bin_col = _ma_col_map(ma_raw_cols).get(code)
                 if bin_col:
@@ -1942,6 +2907,7 @@ def compute_table(
                 avail_num_codes = set(sorted_num_codes)
 
                 def _num_pct_row(val_str: str) -> StubRow:
+                    """Dựng dòng % cho 1 giá trị số *val_str* của câu NUM (không sig)."""
                     val = float(val_str)
                     cnts_: dict[int, int]   = {}
                     pcts_: dict[int, float] = {}
@@ -1953,6 +2919,7 @@ def compute_table(
                                    counts=cnts_, values=pcts_, code=val_str)
 
                 def _num_grp_row(grp_vals: list[str], label: str) -> StubRow:
+                    """Dựng dòng group cho câu NUM: % respondent có giá trị thuộc *grp_vals* (không sig)."""
                     targets = [float(v) for v in grp_vals]
                     g_cnts: dict[int, int]   = {}
                     g_pcts: dict[int, float] = {}
@@ -2007,7 +2974,7 @@ def compute_table(
                 )
 
                 def _cnt_pct_union(target: list[str]) -> tuple[dict, dict]:
-                    """Count/pct for a union of codes (group summary rows)."""
+                    """Count/% cho hợp các code trong *target* (dòng tổng hợp group); MA đếm union."""
                     _cnts: dict[int, int]   = {}
                     _pcts: dict[int, float] = {}
                     for _i in range(n):
@@ -2019,7 +2986,7 @@ def compute_table(
                     return _cnts, _pcts
 
                 def _sa_pct_row(code: str) -> StubRow:
-                    """Build a percent StubRow for a single code."""
+                    """Dựng 1 StubRow percent (kèm sig) cho 1 code."""
                     cnts_: dict[int, int]   = {i: _batch[i][code] for i in range(n)}
                     pcts_: dict[int, float] = {i: cnts_[i] / bases[i] if bases[i] else 0.0
                                                for i in range(n)}
@@ -2031,6 +2998,7 @@ def compute_table(
 
                 if _is_unified_choices(_choices_cfg):
                     def _sa_grp_row(grp_codes: list[str], label: str) -> StubRow:
+                        """Dựng dòng group (net/combine) kèm sig cho câu SA/MA từ *grp_codes*."""
                         g_cnts, g_pcts = _cnt_pct_union(grp_codes)
                         g_sig = (_compute_sig_ma_group(ma_raw_cols, grp_codes, df, banner_cols, sig_config)
                                  if is_ma else

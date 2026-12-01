@@ -1,14 +1,65 @@
-"""Advanced analysis — ``analysis/analysis.json`` → ``vX/analysis.xlsx``.
+"""Phân tích nâng cao — ``analysis/analysis.json`` → ``vX/analysis.xlsx``.
 
-Runs on the same in-memory data as the tables (derived variables, coded FT,
-stacked datasets, weights). ``analysis.json`` is a list of analyses:
+Vai trò
+-------
+Chạy các phân tích nâng cao trên **cùng data trong bộ nhớ** với bảng (biến
+phái sinh, câu FT đã code, dataset stack, trọng số). ``Pipeline.run`` gọi
+``load_analysis_config`` + ``run_analyses`` khi có cấu hình analysis; kết quả
+là 1 file xlsx gồm sheet "Index" (mục lục có link) + 1 sheet mỗi phân tích
+(thông tin chung, các bảng kết quả, biểu đồ). Phần tính toán nằm ở
+``methods.py``; module này đọc cấu hình, lọc/weight data và ghi xlsx.
 
-common keys: "type", "name" (sheet name), "title", "filter" (datatable
-filter syntax), "weight" (weight column / weights.csv, like a table),
-"dataset" (a stacked dataset from derived.json).
+Cấu trúc ``analysis.json``
+--------------------------
+Là 1 **list** phân tích (hoặc dict ``{"analyses": [...]}``). Field chung:
 
-types: penalty, psm, correlation, regression, kda, ca, kmeans — see
-CLAUDE.md ("Workflow E — Phân tích nâng cao") for each schema.
+- ``type`` (bắt buộc): 1 trong các loại bên dưới.
+- ``name`` (bắt buộc, không trùng): tên sheet (ký tự cấm bị thay bằng ``_``,
+  cắt 31 ký tự).
+- ``title``: tiêu đề hiển thị đầu sheet và trong Index.
+- ``filter``: filter theo cú pháp datatable (``and``/``or``/``not``/
+  ``question``+``codes``/``range``).
+- ``weight``: cột trọng số (trong rawdata hoặc ``weights.csv``), giống table.
+- ``dataset``: tên 1 dataset stack định nghĩa trong derived.json
+  (``"op": "stack"``); bỏ trống = data chính.
+
+Tham chiếu biến (``y``, ``x``, ``overall``...) là tên cột rawdata hoặc label
+câu hỏi (SA/NUM → 1 cột, MA → các cột 0/1, matrix → cột từng row,
+multiplenumber → cột từng category). ``y`` nhiều cột → lấy trung bình theo
+dòng.
+
+Các loại (``"type"``):
+
+penalty      Penalty / JAR: ``overall`` (liking tổng), ``attributes``
+             [{question, jar: code JAR, groups: [{label, codes}] (mặc định
+             "Too little"/"Too much" = code dưới/trên JAR, bỏ 98/99), label}],
+             ``by`` (câu chia nhóm, tuỳ chọn), ``min_pct`` (0.2).
+psm          Van Westendorp: ``too_cheap``, ``cheap``, ``expensive``,
+             ``too_expensive``; ``invalid`` (``"error"`` mặc định |
+             ``"drop"``), ``remove_outlier`` (true), ``outlier_k`` (1.5),
+             ``outlier_scale`` (``"raw"`` | ``"log"``).
+correlation  Tương quan từng x với y: ``y``, ``x``, ``method``
+             (``"pearson"`` | ``"spearman"`` | ``"kendall"``).
+regression   Hồi quy tuyến tính OLS/WLS: ``y``, ``x``.
+kda          Key driver analysis: ``y``, ``x``, ``importance`` (``"beta"`` |
+             ``"correlation"``), ``performance`` (tuỳ chọn, 1 cột mỗi driver).
+ca           Correspondence analysis: ``matrix`` (câu Matrix_MA brand ×
+             attribute) HOẶC ``brand`` + ``attributes``; ``dims`` (2),
+             ``nearest`` (3).
+kmeans       Phân khúc k-means: ``x``, ``k`` (số hoặc ``"auto"``), ``max_k``
+             (8), ``scale`` (``"zscore"`` | ``"none"``), ``seed`` (42),
+             ``fillna``.
+
+Ví dụ::
+
+    [
+      {"type": "kda", "name": "KDA", "title": "Driver của hài lòng",
+       "y": "Q10", "x": ["Q11_1", "Q11_2", "Q11_3"], "weight": "w_total"},
+      {"type": "psm", "name": "PSM", "too_cheap": "P1", "cheap": "P2",
+       "expensive": "P3", "too_expensive": "P4", "invalid": "drop"}
+    ]
+
+Xem CLAUDE.md (mục "Workflow E — Phân tích nâng cao") để có schema từng loại.
 """
 from __future__ import annotations
 
@@ -39,10 +90,36 @@ _TITLE = Font(bold=True, size=13, color="1F4E79")
 
 
 class AnalysisConfigError(ValueError):
-    """Invalid analysis.json entry."""
+    """Lỗi 1 mục trong analysis.json không hợp lệ.
+
+    Raise bởi các hàm trong module khi thiếu field, sai loại, tham chiếu không
+    tồn tại... Thông báo bắt đầu bằng vị trí, VD ``"analysis.json #2 (KDA): ..."``.
+    Là subclass của ``ValueError``.
+    """
 
 
 def load_analysis_config(source: "str | Path | list | None") -> list[dict]:
+    """Đọc cấu hình analysis.json thành list phân tích.
+
+    Gọi bởi ``Pipeline.run`` trước ``run_analyses``.
+
+    Parameters
+    ----------
+    source : str | Path | list | None
+        Đường dẫn file analysis.json, hoặc list phân tích có sẵn (trả nguyên),
+        hoặc ``None`` (→ ``[]``). File có thể là list hoặc dict
+        ``{"analyses": [...]}``.
+
+    Returns
+    -------
+    list[dict]
+        Danh sách phân tích, giữ nguyên thứ tự.
+
+    Raises
+    ------
+    AnalysisConfigError
+        Khi nội dung file không phải list.
+    """
     if source is None:
         return []
     if isinstance(source, list):
@@ -58,7 +135,24 @@ def load_analysis_config(source: "str | Path | list | None") -> list[dict]:
 # ── data access ───────────────────────────────────────────────────────────────
 
 class _Data:
+    """Truy cập data cho 1 phân tích: df + metadata + bảng tra label/nhãn cột.
+
+    ``run_analyses`` tạo 1 ``_Data`` cho mỗi phân tích (tạo lại sau khi lọc
+    filter / gắn weight) rồi truyền cho hàm ``_run_*`` tương ứng.
+    """
+
     def __init__(self, df: pd.DataFrame, metadata: dict, lang: str):
+        """Khởi tạo và dựng bảng tra cứu.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Data của phân tích (đã lọc filter nếu có).
+        metadata : dict
+            Metadata tương ứng (data chính hoặc dataset stack).
+        lang : str
+            Ngôn ngữ nhãn, ``"vi"`` hoặc ``"en"``.
+        """
         from surveyflow.steps.export import column_info
         from surveyflow.steps.table.table_step import _build_lookup_maps
         self.df = df
@@ -68,17 +162,61 @@ class _Data:
         self.lang = lang
 
     def label(self, col: str) -> str:
+        """Nhãn hiển thị của 1 cột rawdata (từ ``column_info``); không có thì trả tên cột.
+
+        Parameters
+        ----------
+        col : str
+            Tên cột rawdata.
+
+        Returns
+        -------
+        str
+            Nhãn cột theo ``lang``.
+        """
         return (self.info.get(col) or {}).get("label") or col
 
     def qtitle(self, q: str) -> str:
+        """Tiêu đề của 1 câu hỏi: ``title_i18n`` → ``question_i18n`` → chính label.
+
+        Parameters
+        ----------
+        q : str
+            Label câu hỏi.
+
+        Returns
+        -------
+        str
+            Tiêu đề theo ``lang`` (fallback ``en`` rồi ``vi``).
+        """
         m = self.q_meta.get(q) or {}
         t = m.get("title_i18n") or m.get("question_i18n") or {}
         return (t.get(self.lang) or t.get("en") or t.get("vi") or q) if isinstance(t, dict) else str(t)
 
     def expand(self, ref: str, where: str) -> "list[str]":
-        """Column(s) behind a reference: a df column, or a question label
-        (SA/NUM → 1 column, MA → its 0/1 columns, matrix → its row columns,
-        multiplenumber → its category columns)."""
+        """Các cột nằm sau 1 tham chiếu: tên cột df, hoặc label câu hỏi.
+
+        SA/NUM → 1 cột, MA → các cột 0/1, Matrix_SA/Matrix_NUM → cột đầu
+        tiên của từng row, multiplenumber → các cột category. Chỉ giữ các cột
+        có trong df.
+
+        Parameters
+        ----------
+        ref : str
+            Tên cột rawdata hoặc label câu hỏi.
+        where : str
+            Nhãn vị trí dùng trong thông báo lỗi, VD "analysis.json #2 (KDA)".
+
+        Returns
+        -------
+        list[str]
+            Tên các cột.
+
+        Raises
+        ------
+        AnalysisConfigError
+            Khi không có cột/câu tên ``ref``, hoặc câu đó không có cột nào trong data.
+        """
         if ref in self.df.columns:
             return [ref]
         m = self.q_meta.get(ref)
@@ -97,16 +235,55 @@ class _Data:
         return cols
 
     def num(self, col: str) -> pd.Series:
+        """Cột ``col`` của df dạng số (giá trị không phải số → NaN)."""
         return pd.to_numeric(self.df[col], errors="coerce")
 
     def frame(self, refs: "list[str]", where: str) -> pd.DataFrame:
+        """DataFrame số gồm mọi cột của các tham chiếu (mở bằng ``expand``, không trùng).
+
+        Parameters
+        ----------
+        refs : list[str]
+            Danh sách tên cột / label câu hỏi.
+        where : str
+            Nhãn vị trí dùng trong thông báo lỗi.
+
+        Returns
+        -------
+        pd.DataFrame
+            Mỗi cột 1 biến số, giữ thứ tự.
+
+        Raises
+        ------
+        AnalysisConfigError
+            Khi 1 tham chiếu không hợp lệ (xem ``expand``).
+        """
         cols: list[str] = []
         for r in refs:
             cols += [c for c in self.expand(r, where) if c not in cols]
         return pd.DataFrame({c: self.num(c) for c in cols})
 
     def y(self, refs, where: str) -> pd.Series:
-        refs = [refs] if isinstance(refs, str) else list(refs or [])
+        """Biến phụ thuộc (y): 1 cột, hoặc trung bình theo dòng nếu tham chiếu ra nhiều cột.
+
+        Parameters
+        ----------
+        refs : str | list[str] | None
+            1 tham chiếu hoặc list tham chiếu (tên cột / label câu).
+        where : str
+            Nhãn vị trí dùng trong thông báo lỗi.
+
+        Returns
+        -------
+        pd.Series
+            Giá trị y cho mỗi respondent.
+
+        Raises
+        ------
+        AnalysisConfigError
+            Khi ``refs`` rỗng ("'y' is required") hoặc tham chiếu không hợp lệ.
+        """
+        refs =[refs] if isinstance(refs, str) else list(refs or [])
         if not refs:
             raise AnalysisConfigError(f"{where}: 'y' is required")
         f = self.frame(refs, where)
@@ -117,7 +294,39 @@ class _Data:
 # a block = ("table", title, DataFrame) | ("chart", kind, payload)
 
 def _run_penalty(a: dict, d: _Data, w, where):
-    ol = d.y(a.get("overall"), f"{where} overall")
+    """Chạy phân tích ``penalty`` (JAR / mean-drop), xem ``methods.penalty``.
+
+    Mỗi attribute: cột JAR = cột đầu tiên của ``question``; nếu không khai
+    ``groups`` thì tự tạo "Too little" (code < JAR nhỏ nhất) và "Too much"
+    (code > JAR lớn nhất) từ ``choices_i18n``, bỏ 98/99. Có ``by`` → 1 bảng
+    cho mỗi code của câu ``by``.
+
+    Parameters
+    ----------
+    a : dict
+        Mục analysis.json: ``overall`` (bắt buộc), ``attributes`` (bắt buộc,
+        [{question, jar, groups, label}]), ``by`` (tuỳ chọn), ``min_pct``
+        (float, mặc định 0.2).
+    d : _Data
+        Data của phân tích.
+    w : pd.Series | None
+        Trọng số (``None`` = không weight).
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[list, dict]
+        (blocks, info): blocks = list ``("table", tiêu đề, DataFrame)``; info =
+        ``{"n": số người có overall}``.
+
+    Raises
+    ------
+    AnalysisConfigError
+        Khi thiếu ``attributes`` hoặc 1 attribute thiếu ``jar``, hoặc tham
+        chiếu không hợp lệ.
+    """
+    ol =d.y(a.get("overall"), f"{where} overall")
     attrs = a.get("attributes") or []
     if not attrs:
         raise AnalysisConfigError(f"{where}: 'attributes' is required")
@@ -160,7 +369,40 @@ def _run_penalty(a: dict, d: _Data, w, where):
 
 
 def _run_psm(a: dict, d: _Data, w, where):
-    cols = {k: d.expand(a.get(k) or "", f"{where} {k}")[0] if a.get(k) else None for k in M.PSM_KEYS}
+    """Chạy phân tích ``psm`` (Van Westendorp), xem ``methods.psm``.
+
+    Kiểm tra thứ tự too_cheap < cheap < expensive < too_expensive (và
+    too_cheap > 0 khi ``outlier_scale="log"``). Người có trả lời nhưng sai
+    thứ tự: ``invalid="error"`` (mặc định) → lỗi kèm tối đa 10 task_id;
+    ``"drop"`` → bỏ đi kèm warning. Người bỏ trống toàn bộ cũng bị loại.
+
+    Parameters
+    ----------
+    a : dict
+        Mục analysis.json: ``too_cheap``, ``cheap``, ``expensive``,
+        ``too_expensive`` (bắt buộc, mỗi cái 1 tham chiếu), ``invalid``
+        (``"error"`` | ``"drop"``), ``remove_outlier`` (bool, mặc định True),
+        ``outlier_k`` (float, 1.5), ``outlier_scale`` (``"raw"`` | ``"log"``).
+    d : _Data
+        Data của phân tích.
+    w : pd.Series | None
+        Trọng số (``None`` = không weight).
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[list, dict]
+        (blocks, info): bảng "Price points", "Respondents", "Cumulative
+        curves" + chart ``"psm"``; info = ``{"n": số người dùng để tính}``.
+
+    Raises
+    ------
+    AnalysisConfigError
+        Khi thiếu 1 trong 4 câu giá, hoặc có người sai thứ tự và
+        ``invalid="error"``.
+    """
+    cols ={k: d.expand(a.get(k) or "", f"{where} {k}")[0] if a.get(k) else None for k in M.PSM_KEYS}
     missing = [k for k, v in cols.items() if not v]
     if missing:
         raise AnalysisConfigError(f"{where}: psm needs {list(M.PSM_KEYS)}, missing {missing}")
@@ -195,7 +437,31 @@ def _run_psm(a: dict, d: _Data, w, where):
 
 
 def _run_corr(a: dict, d: _Data, w, where):
-    method = a.get("method", "pearson")
+    """Chạy phân tích ``correlation``: tương quan từng x với y, xem ``methods.correlation``.
+
+    Parameters
+    ----------
+    a : dict
+        Mục analysis.json: ``y``, ``x`` (list tham chiếu), ``method``
+        (``"pearson"`` mặc định | ``"spearman"`` | ``"kendall"``).
+    d : _Data
+        Data của phân tích.
+    w : pd.Series | None
+        Trọng số (chỉ áp dụng cho pearson).
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[list, dict]
+        (1 bảng tương quan kèm cột ``label``, ``{"n": số người có y}``).
+
+    Raises
+    ------
+    AnalysisConfigError
+        Khi ``method`` không hợp lệ, thiếu ``y`` hoặc tham chiếu sai.
+    """
+    method =a.get("method", "pearson")
     if method not in M.CORR_METHODS:
         raise AnalysisConfigError(f"{where}: method must be one of {M.CORR_METHODS}")
     y = d.y(a.get("y"), where)
@@ -207,7 +473,32 @@ def _run_corr(a: dict, d: _Data, w, where):
 
 
 def _run_reg(a: dict, d: _Data, w, where):
-    y = d.y(a.get("y"), where)
+    """Chạy phân tích ``regression`` (OLS, WLS khi có weight), xem ``methods.regression``.
+
+    Parameters
+    ----------
+    a : dict
+        Mục analysis.json: ``y``, ``x`` (list tham chiếu).
+    d : _Data
+        Data của phân tích.
+    w : pd.Series | None
+        Trọng số (``None`` = OLS).
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[list, dict]
+        (bảng "Model fit" (n, R², Adjusted R²) + "Coefficients", ``{"n": n}``).
+
+    Raises
+    ------
+    AnalysisConfigError
+        Khi thiếu ``y`` hoặc tham chiếu sai.
+    ValueError
+        Từ ``methods.regression`` khi không đủ trường hợp đầy đủ.
+    """
+    y =d.y(a.get("y"), where)
     X = d.frame(a.get("x") or [], where)
     res = M.regression(y, X, w)
     tab = res["coefficients"]
@@ -218,7 +509,36 @@ def _run_reg(a: dict, d: _Data, w, where):
 
 
 def _run_kda(a: dict, d: _Data, w, where):
-    y = d.y(a.get("y"), where)
+    """Chạy ``kda`` (key driver analysis), xem ``methods.kda``.
+
+    ``performance`` (nếu có) phải ra đúng 1 cột cho mỗi driver trong ``x``,
+    theo cùng thứ tự; giá trị performance = trung bình (có weight) mỗi cột.
+
+    Parameters
+    ----------
+    a : dict
+        Mục analysis.json: ``y``, ``x`` (list driver), ``importance``
+        (``"beta"`` mặc định | ``"correlation"``), ``performance`` (tuỳ chọn).
+    d : _Data
+        Data của phân tích.
+    w : pd.Series | None
+        Trọng số (``None`` = không weight).
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[list, dict]
+        (bảng "Key drivers" + chart ``"kda"``, ``{"n": số người có y}``).
+
+    Raises
+    ------
+    AnalysisConfigError
+        Khi số cột ``performance`` ≠ số driver, thiếu ``y`` hoặc tham chiếu sai.
+    ValueError
+        Từ ``methods.kda`` khi ``importance`` không hợp lệ.
+    """
+    y =d.y(a.get("y"), where)
     X = d.frame(a.get("x") or [], where)
     perf = None
     if a.get("performance"):
@@ -233,6 +553,40 @@ def _run_kda(a: dict, d: _Data, w, where):
 
 
 def _run_ca(a: dict, d: _Data, w, where):
+    """Chạy ``ca`` (correspondence analysis), xem ``methods.correspondence``.
+
+    Dựng bảng đếm (có weight) attribute × brand theo 1 trong 2 cách:
+    ``matrix`` = câu Matrix_MA (row = brand, column = attribute); hoặc
+    ``brand`` (câu SA brand) + ``attributes`` (các cột 0/1), đếm người thuộc
+    brand đó có chọn attribute. Nhãn attribute ở cách 2 = phần sau " — "
+    cuối cùng của nhãn cột.
+
+    Parameters
+    ----------
+    a : dict
+        Mục analysis.json: ``matrix`` HOẶC ``brand`` + ``attributes``;
+        ``dims`` (int, mặc định 2), ``nearest`` (int, mặc định 3).
+    d : _Data
+        Data của phân tích.
+    w : pd.Series | None
+        Trọng số (``None`` = đếm người).
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[list, dict]
+        (bảng "Inertia", "Coordinates", "Nearest attributes", "Contingency
+        table" + chart ``"ca"``, ``{"n": số dòng data}``).
+
+    Raises
+    ------
+    AnalysisConfigError
+        Khi ``matrix`` không phải Matrix_MA, hoặc thiếu cả ``matrix`` lẫn
+        ``brand``/``attributes``.
+    ValueError
+        Từ ``methods.correspondence`` khi bảng có < 2 hàng/cột có số đếm.
+    """
     if a.get("matrix"):
         q = a["matrix"]
         m = d.q_meta.get(q) or {}
@@ -274,7 +628,38 @@ def _run_ca(a: dict, d: _Data, w, where):
 
 
 def _run_kmeans(a: dict, d: _Data, w, where):
-    X = d.frame(a.get("x") or [], where)
+    """Chạy ``kmeans``: phân khúc và mô tả (profile) từng cluster.
+
+    Chỉ dùng trường hợp đầy đủ (sau ``fillna``). Luôn tính WCSS cho k =
+    2..max(3, ``max_k``) để vẽ elbow; ``k="auto"`` → chọn bằng ``methods.knee``.
+    Cùng thuật toán với phép ``kmeans`` trong derived.json. Không dùng trọng
+    số (``w`` bị bỏ qua).
+
+    Parameters
+    ----------
+    a : dict
+        Mục analysis.json: ``x`` (list tham chiếu), ``k`` (int hoặc
+        ``"auto"`` mặc định), ``max_k`` (8), ``scale`` (``"zscore"`` |
+        ``"none"``), ``seed`` (42), ``fillna`` (số, tuỳ chọn).
+    d : _Data
+        Data của phân tích.
+    w : pd.Series | None
+        Trọng số — không dùng.
+    where : str
+        Nhãn vị trí dùng trong thông báo lỗi.
+
+    Returns
+    -------
+    tuple[list, dict]
+        (bảng "Cluster sizes", "Profile (mean of each variable)", "Elbow
+        (chosen k = k)" + chart ``"elbow"``, ``{"n": số người, "k": k}``).
+
+    Raises
+    ------
+    AnalysisConfigError
+        Khi có < 10 trường hợp đầy đủ hoặc tham chiếu sai.
+    """
+    X =d.frame(a.get("x") or [], where)
     if a.get("fillna") is not None:
         X = X.fillna(float(a["fillna"]))
     X = X.dropna()
@@ -308,16 +693,19 @@ _RUNNERS = {"penalty": _run_penalty, "psm": _run_psm, "correlation": _run_corr,
 
 
 def _txt(v, lang, fallback=""):
+    """Lấy chuỗi từ nhãn ``v`` (dict i18n hoặc chuỗi) theo ``lang`` (fallback ``en``/``vi``); rỗng → ``fallback`` (mặc định "")."""
     if isinstance(v, dict):
         return v.get(lang) or v.get("en") or v.get("vi") or fallback
     return v or fallback
 
 
 def _as_list(v):
+    """Chuẩn hoá ``v`` thành list: chuỗi → [chuỗi], None → [], iterable → list."""
     return [v] if isinstance(v, str) else list(v or [])
 
 
 def _wcount(mask: pd.Series, w) -> float:
+    """Đếm số True trong ``mask`` (NA = False); có trọng số ``w`` (Series hoặc None) thì cộng trọng số."""
     mask = mask.fillna(False)
     return float(mask.sum()) if w is None else float(w[mask].sum())
 
@@ -325,6 +713,29 @@ def _wcount(mask: pd.Series, w) -> float:
 # ── xlsx ──────────────────────────────────────────────────────────────────────
 
 def _write_table(ws, r: int, title: str, df: pd.DataFrame) -> "tuple[int, int, int]":
+    """Ghi 1 bảng kết quả vào sheet: dòng tiêu đề, dòng header, rồi dữ liệu.
+
+    Kiểu numpy được đổi sang kiểu Python (NaN → ô trống). Số thực có format
+    ``0.0%`` nếu tên cột bắt đầu bằng ``pct`` hoặc là 1 trong 4 cột PSM, còn
+    lại ``0.000``. Độ rộng cột tối thiểu 14.
+
+    Parameters
+    ----------
+    ws : openpyxl Worksheet
+        Sheet đích.
+    r : int
+        Dòng bắt đầu (dòng tiêu đề).
+    title : str
+        Tiêu đề bảng (in đậm).
+    df : pd.DataFrame
+        Bảng cần ghi (không ghi index).
+
+    Returns
+    -------
+    tuple[int, int, int]
+        (dòng dữ liệu đầu, dòng dữ liệu cuối, dòng trống tiếp theo cho bảng sau
+        — chừa 1 dòng trống).
+    """
     ws.cell(r, 1, title).font = _BOLD
     r += 1
     for j, c in enumerate(df.columns, 1):
@@ -352,6 +763,33 @@ def _write_table(ws, r: int, title: str, df: pd.DataFrame) -> "tuple[int, int, i
 
 def _scatter(ws, anchor: str, first: int, last: int, xcol: int, ycol: int, namecol: int, title: str,
              xt: str, yt: str):
+    """Vẽ scatter chart: mỗi dòng dữ liệu là 1 series 1 điểm, nhãn điểm = tên series.
+
+    Dùng cho bản đồ KDA và CA.
+
+    Parameters
+    ----------
+    ws : openpyxl Worksheet
+        Sheet chứa dữ liệu và chart.
+    anchor : str
+        Ô neo chart, VD ``"H2"``.
+    first : int
+        Dòng dữ liệu đầu.
+    last : int
+        Dòng dữ liệu cuối.
+    xcol : int
+        Cột (1-based) chứa giá trị trục x.
+    ycol : int
+        Cột (1-based) chứa giá trị trục y.
+    namecol : int
+        Cột (1-based) chứa tên điểm.
+    title : str
+        Tiêu đề chart.
+    xt : str
+        Tiêu đề trục x.
+    yt : str
+        Tiêu đề trục y.
+    """
     ch = ScatterChart()
     ch.title, ch.style, ch.legend = title, 13, None
     ch.x_axis.title, ch.y_axis.title = xt, yt
@@ -370,6 +808,26 @@ def _scatter(ws, anchor: str, first: int, last: int, xcol: int, ycol: int, namec
 
 
 def _write_analysis(ws, a: dict, blocks, info: dict) -> None:
+    """Ghi 1 sheet phân tích: tiêu đề, thông tin chung, các bảng, rồi chart.
+
+    Thông tin chung: Type, Filter (JSON hoặc "No filter"), Weight (hoặc
+    "Unweighted"), Dataset (hoặc "main"), n. Chart đặt bên phải bảng rộng
+    nhất: ``psm`` → line chart 4 đường cong, ``kda`` → scatter importance_z ×
+    performance_z, ``ca`` → scatter Dim 1 × Dim 2, ``elbow`` → line WCSS.
+
+    Parameters
+    ----------
+    ws : openpyxl Worksheet
+        Sheet đích (đã tạo).
+    a : dict
+        Mục analysis.json (dùng ``title``/``name``, ``type``, ``filter``,
+        ``weight``, ``dataset``).
+    blocks : list
+        Kết quả của hàm ``_run_*``: ``("table", tiêu đề, DataFrame)`` hoặc
+        ``("chart", loại, payload)``.
+    info : dict
+        Thông tin kèm theo, ít nhất ``"n"``.
+    """
     ws.cell(1, 1, a.get("title") or a["name"]).font = _TITLE
     meta = [("Type", a["type"]), ("Filter", json.dumps(a.get("filter"), ensure_ascii=False)
                                   if a.get("filter") else "No filter"),
@@ -416,7 +874,24 @@ def _write_analysis(ws, a: dict, blocks, info: dict) -> None:
 
 
 def _sheet_name(name: str, used: set) -> str:
-    base = re.sub(r"[\[\]\*\?/\\:]", "_", name)[:31] or "Analysis"
+    """Tạo tên sheet Excel hợp lệ và không trùng.
+
+    Thay ký tự cấm ``[]*?/\\:`` bằng ``_``, cắt 31 ký tự (rỗng → "Analysis");
+    trùng (không phân biệt hoa/thường) → thêm hậu tố ``_2``, ``_3``...
+
+    Parameters
+    ----------
+    name : str
+        Tên mong muốn (field ``name`` của phân tích).
+    used : set
+        Tập tên đã dùng (chữ thường); được cập nhật thêm tên mới.
+
+    Returns
+    -------
+    str
+        Tên sheet.
+    """
+    base =re.sub(r"[\[\]\*\?/\\:]", "_", name)[:31] or "Analysis"
     n, k = base, 1
     while n.lower() in used:
         k += 1
@@ -430,8 +905,42 @@ def _sheet_name(name: str, used: set) -> str:
 def run_analyses(df: pd.DataFrame, metadata: dict, config: list[dict], out_path: "str | Path",
                  data_dir: "str | Path | None" = None, datasets: "dict | None" = None,
                  lang: str = "vi") -> dict:
-    """Run every analysis of *config* and write one xlsx (an "Index" sheet
-    plus one sheet per analysis). Returns {name: {"blocks", "info"}}."""
+    """Chạy mọi phân tích trong *config* và ghi 1 file xlsx (sheet "Index" + 1 sheet mỗi phân tích).
+
+    Hàm chính của module — ``Pipeline.run`` gọi khi có cấu hình analysis.
+    Với mỗi phân tích: kiểm tra ``type``/``name``, chọn dataset (data chính
+    hoặc dataset stack), lọc ``filter``, gắn ``weight`` (giống table), rồi chạy
+    hàm ``_run_*`` tương ứng. Mọi phân tích được chạy xong rồi mới ghi file.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Rawdata (đã có biến phái sinh / FT đã code).
+    metadata : dict
+        Metadata tương ứng.
+    config : list[dict]
+        List phân tích (từ ``load_analysis_config``).
+    out_path : str | Path
+        Đường dẫn file xlsx đầu ra (thư mục cha được tạo nếu chưa có), VD
+        ``vX/analysis.xlsx``.
+    data_dir : str | Path | None, default None
+        Thư mục ``data/`` (để đọc ``weights.csv`` khi dùng ``weight``).
+    datasets : dict | None, default None
+        Dataset stack từ derived.json: ``{name: (df, metadata)}``.
+    lang : str, default "vi"
+        Ngôn ngữ nhãn: ``"vi"`` hoặc ``"en"``.
+
+    Returns
+    -------
+    dict
+        ``{name: {"type", "blocks", "info", "cfg"}}`` cho mỗi phân tích.
+
+    Raises
+    ------
+    AnalysisConfigError
+        Khi ``type`` không hợp lệ, thiếu/trùng ``name``, ``dataset`` không tồn
+        tại, hoặc lỗi riêng của từng loại phân tích.
+    """
     from surveyflow.steps.table.table_generator import WEIGHT_COL
     from surveyflow.steps.table.table_step import _attach_weight
 

@@ -1,4 +1,16 @@
-"""TableStep: datatable.json + rawdata + metadata → datatable.xlsx (multi-sheet)."""
+"""TableStep: datatable.json + rawdata + metadata → datatable.xlsx (nhiều sheet).
+
+Module bước "table" của pipeline. ``TableStep.compute()`` tính bảng chéo
+(banner × stub) cho từng table item trong ``datatable.json`` (áp filter cấp
+table, trọng số, sig test, banner_matrix, matrix_orientation, dataset stack...),
+``TableStep.render_xlsx()`` ghi ``datatable.xlsx`` (mỗi table item × mỗi sheet
+trong ``tables`` = 1 worksheet, kèm sheet "Content" mục lục có hyperlink), và
+``TableStep.render_chart_data()`` xuất ``chart_data.json`` cho appendix PPTX.
+
+Được ``surveyflow.pipeline.Pipeline`` gọi ở Step 2 (table step); module cũng
+chứa các helper định dạng ô Excel, layout banner, cấu hình sig test và gắn
+trọng số (weights.csv).
+"""
 from __future__ import annotations
 
 import logging
@@ -49,7 +61,22 @@ _S_MED   = Side(style="medium", color="000000")
 _S_THICK = Side(style="thick",  color="000000")
 
 def _brd(thick_left: bool = False, thick_bottom: bool = False) -> Border:
-    """Build a cell border with optional thick left (group sep) and thick bottom (section sep)."""
+    """Tạo border ô (màu đen), tuỳ chọn viền trái dày và viền dưới đậm.
+
+    Dùng trong ``_write_sheet`` cho mọi ô header/data.
+
+    Parameters
+    ----------
+    thick_left : bool
+        True → viền trái ``thick`` (phân cách giữa các nhóm banner). Mặc định False (thin).
+    thick_bottom : bool
+        True → viền dưới ``medium`` (phân cách section/cuối block câu hỏi). Mặc định False (thin).
+
+    Returns
+    -------
+    Border
+        Border openpyxl; viền phải và trên luôn thin.
+    """
     return Border(
         left   = _S_THICK if thick_left   else _S_THIN,
         right  = _S_THIN,
@@ -69,8 +96,23 @@ _VALUE_ONLY_TYPES = ("mean", "std", "se", "nps", "min", "max", "median", "q1", "
 _FORMULA_TRIGGER = ("=", "+", "-", "@", "\t", "\r")
 
 def _safe_str(v: Any) -> str:
-    """Prevent Excel formula injection by prepending a space to values that
-    would otherwise be interpreted as formulas (starting with =, +, -, @, etc.)."""
+    """Chống Excel formula injection: chuyển giá trị thành chuỗi và thêm 1 dấu
+    cách phía trước nếu chuỗi bắt đầu bằng ký tự Excel hiểu là công thức
+    (``=``, ``+``, ``-``, ``@``, tab, ``\\r``).
+
+    Dùng cho mọi text lấy từ config/metadata trước khi ghi vào ô (title,
+    label câu hỏi, label banner...).
+
+    Parameters
+    ----------
+    v : Any
+        Giá trị cần ghi; None → ``""``.
+
+    Returns
+    -------
+    str
+        Chuỗi an toàn để ghi vào ô.
+    """
     s = str(v) if v is not None else ""
     if s and s[0] in _FORMULA_TRIGGER:
         return " " + s
@@ -81,18 +123,37 @@ _MAX_SHEET_NAME = 31  # Excel's hard limit
 
 
 def _safe_sheet_name(sub_title: str, base_name: str, used: set[str]) -> str:
-    """Build a worksheet title that fits Excel's 31-character limit and is
-    unique within the workbook.
+    """Tạo tên worksheet vừa giới hạn 31 ký tự của Excel và không trùng trong workbook.
 
-    openpyxl only *warns* ("Title is more than 31 characters …") when you
-    hand it a longer title — it neither truncates nor raises, so the
-    over-length name is written verbatim and the resulting .xlsx can fail to
-    open cleanly in real Excel. `sub_title` is free text (e.g. "Appendix -
-    Hảo Hảo") and easily pushes `"{sub_title} - {base_name}"` past 31 chars,
-    so truncate here instead: keep the short/meaningful `base_name`
-    ("Count"/"Pct"/"Sig") intact and shorten `sub_title`, then append a
-    numeric suffix on collision so two truncated names never silently
-    overwrite each other's sheet."""
+    openpyxl chỉ *cảnh báo* ("Title is more than 31 characters …") khi nhận
+    title dài hơn — không cắt ngắn cũng không raise, nên tên quá dài được ghi
+    nguyên văn và file .xlsx có thể không mở sạch được trong Excel thật.
+    ``sub_title`` là text tự do (VD "Appendix - Hảo Hảo") nên dễ đẩy
+    ``"{sub_title} - {base_name}"`` vượt 31 ký tự → cắt ngắn ở đây: giữ nguyên
+    ``base_name`` ngắn/có nghĩa ("Count"/"Pct"/"Sig"), rút ngắn ``sub_title``,
+    rồi thêm hậu tố số ``" (2)"``, ``" (3)"``... khi trùng để 2 tên bị cắt
+    không bao giờ âm thầm ghi đè sheet của nhau. Được ``render_xlsx`` gọi cho
+    mỗi sheet.
+
+    Parameters
+    ----------
+    sub_title : str
+        ``sub_title`` của table item; rỗng → tên chỉ là ``base_name``.
+    base_name : str
+        Tên sheet trong ``tables[]`` (field ``"sheet"``, VD ``"Pct"``).
+    used : set[str]
+        Tập tên sheet đã dùng trong workbook; tên trả về được THÊM vào tập này (sửa tại chỗ).
+
+    Returns
+    -------
+    str
+        Tên sheet hợp lệ (≤ 31 ký tự), duy nhất.
+
+    Raises
+    ------
+    ValueError
+        Khi không tạo được tên duy nhất sau 998 hậu tố.
+    """
     full = f"{sub_title} - {base_name}" if sub_title else base_name
     if len(full) <= _MAX_SHEET_NAME:
         name = full
@@ -118,6 +179,35 @@ def _safe_sheet_name(sub_title: str, base_name: str, used: set[str]) -> str:
 
 def _set(ws, row, col, val=None, *, font=None, fill=None, align=None,
          border=None, num_fmt=None):
+    """Ghi giá trị và style vào 1 ô; chỉ set những thuộc tính được truyền (khác None/rỗng).
+
+    Helper dùng khắp ``_write_sheet``/``_write_content_sheet``.
+
+    Parameters
+    ----------
+    ws : Worksheet
+        Worksheet openpyxl.
+    row : int
+        Số dòng (bắt đầu từ 1).
+    col : int
+        Số cột (bắt đầu từ 1).
+    val : Any
+        Giá trị ô; None = giữ nguyên giá trị hiện có (chỉ đổi style). Mặc định None.
+    font : Font | None
+        Font openpyxl. Mặc định None (không đổi).
+    fill : PatternFill | None
+        Màu nền. Mặc định None.
+    align : Alignment | None
+        Căn lề. Mặc định None.
+    border : Border | None
+        Viền ô. Mặc định None.
+    num_fmt : str | None
+        Number format Excel (VD ``"0%"``, ``"0.00"``). Mặc định None.
+
+    Returns
+    -------
+    None
+    """
     cell = ws.cell(row=row, column=col)
     if val is not None:
         cell.value = val
@@ -129,6 +219,25 @@ def _set(ws, row, col, val=None, *, font=None, fill=None, align=None,
 
 
 def _merge(ws, r1, c1, r2, c2):
+    """Merge vùng ô (r1, c1)→(r2, c2); bỏ qua nếu vùng chỉ có 1 ô.
+
+    Parameters
+    ----------
+    ws : Worksheet
+        Worksheet openpyxl.
+    r1 : int
+        Dòng đầu.
+    c1 : int
+        Cột đầu.
+    r2 : int
+        Dòng cuối.
+    c2 : int
+        Cột cuối.
+
+    Returns
+    -------
+    None
+    """
     if r1 == r2 and c1 == c2:
         return
     ws.merge_cells(start_row=r1, start_column=c1, end_row=r2, end_column=c2)
@@ -137,16 +246,31 @@ def _merge(ws, r1, c1, r2, c2):
 # ── Banner column layout ───────────────────────────────────────────────────────
 
 def _banner_layout(banner_cols: list[BannerColumn], show_sig: bool) -> list[dict]:
-    """
-    Return a flat list of column-slot dicts, one per Excel data column.
+    """Trả về danh sách phẳng các "slot" cột, mỗi slot ứng với 1 cột data Excel.
 
-    Fields per slot
-    ---------------
-    kind           : "data" | "sig"
-    banner         : BannerColumn
-    bc_index       : int   — position in banner_cols, used to index StubRow dicts
-    first_in_group : bool  — True on the first column of each new banner group
-                             → render a thick left border to visually separate groups
+    Mỗi banner column sinh 1 slot ``"data"``; nếu ``show_sig`` thì thêm ngay
+    sau nó 1 slot ``"sig"`` (cột hẹp chứa ký tự sig). Được ``_write_sheet`` gọi.
+
+    Các field của mỗi slot:
+
+    - ``kind`` : ``"data"`` | ``"sig"``
+    - ``banner`` : BannerColumn
+    - ``bc_index`` : int — vị trí trong ``banner_cols``, dùng để index các dict
+      ``values``/``counts``/``sig_marks`` của StubRow
+    - ``first_in_group`` : bool — True ở cột đầu tiên của mỗi nhóm banner mới
+      → vẽ viền trái dày để tách các nhóm (slot ``"sig"`` luôn False)
+
+    Parameters
+    ----------
+    banner_cols : list[BannerColumn]
+        Các cột banner của table (đã build/nest).
+    show_sig : bool
+        True nếu sheet bật sig test (``show_sig`` trong ``tables[]``).
+
+    Returns
+    -------
+    list[dict]
+        Danh sách slot theo thứ tự cột.
     """
     slots: list[dict] = []
     prev_group: str | None = None
@@ -172,7 +296,23 @@ _SIG_SHEET_KEYS = ("levels", "method", "min_base", "sig_pairs", "p_adjust", "sig
 
 
 def _sheet_sig_options(sheet: dict) -> dict:
-    """The sig-test keys of one tables[] sheet, with defaults filled in."""
+    """Lấy các key sig test của 1 sheet trong ``tables[]``, điền giá trị mặc định nếu thiếu.
+
+    Mặc định: ``levels=[90, 95]``, ``method="independent"``,
+    ``min_base=DEFAULT_MIN_BASE``, ``sig_pairs=None``, ``p_adjust=None``,
+    ``sig_total=DEFAULT_SIG_TOTAL``. Dùng bởi ``_sig_config_from_tables`` (để
+    tính sig) và ``_write_sheet`` (để in chú thích sig).
+
+    Parameters
+    ----------
+    sheet : dict
+        1 phần tử của mảng ``"tables"`` trong table item.
+
+    Returns
+    -------
+    dict
+        ``{"levels", "method", "min_base", "sig_pairs", "p_adjust", "sig_total"}``.
+    """
     return {
         "levels":    sheet.get("levels", [90, 95]),
         "method":    sheet.get("method", "independent"),
@@ -184,11 +324,37 @@ def _sheet_sig_options(sheet: dict) -> dict:
 
 
 def _sig_config_from_tables(cfg: dict, tag: str = "") -> dict:
-    """Build the sig_config used by compute_table() for one table item.
+    """Dựng ``sig_config`` mà ``compute_table()`` dùng cho 1 table item.
 
-    Sig marks are computed once per table item, so every enabled sig sheet of
-    the item must agree on the options (levels are unioned, as before). Each
-    sheet is validated first — invalid options raise SigConfigError.
+    Ký tự sig được tính 1 lần cho mỗi table item, nên mọi sheet sig đang bật
+    (``show_sig`` true và ``enabled`` khác False) của item phải thống nhất
+    option: ``levels`` được gộp (union) như trước; các option khác lấy theo
+    sheet sig đầu tiên, khác nhau thì log cảnh báo. Mỗi sheet được validate
+    trước (``validate_sheet_sig``); ``method="related"`` chỉ hợp lệ khi table có
+    ``banner_matrix`` hoặc ``matrix_orientation == "horizontal"``. Được
+    ``TableStep.compute`` gọi.
+
+    Parameters
+    ----------
+    cfg : dict
+        1 table item trong datatable.json (đọc ``tables``, ``banner_matrix``,
+        ``matrix_orientation``).
+    tag : str
+        Tiền tố dùng trong log/thông báo lỗi để chỉ rõ table (VD
+        ``"[1/3] General"``). Mặc định ``""``.
+
+    Returns
+    -------
+    dict
+        Không có sheet sig nào → ``{"enabled": False, "levels": [90, 95],
+        "method": "independent"}``; ngược lại ``{"enabled": True, "levels":
+        [...] (đã sort), "method", "min_base", "sig_pairs", "p_adjust",
+        "sig_total"}``.
+
+    Raises
+    ------
+    SigConfigError
+        Khi option sig của 1 sheet không hợp lệ (raise từ ``validate_sheet_sig``).
     """
     paired_ok = bool(cfg.get("banner_matrix")) or cfg.get("matrix_orientation") == "horizontal"
     sig_sheets = [t for t in cfg.get("tables", [])
@@ -221,19 +387,55 @@ ID_COL = "task_id"
 
 
 class WeightConfigError(ValueError):
-    """Invalid or missing weights for a table's "weight" setting."""
+    """Lỗi trọng số không hợp lệ hoặc bị thiếu cho field ``"weight"`` của 1 table.
+
+    Raise bởi ``_attach_weight`` (VD không tìm thấy cột/weights.csv, trùng
+    ``task_id``, weight thiếu/không phải số/âm, tổng weight = 0). Kế thừa
+    ``ValueError``; pipeline dừng kèm vài ``task_id`` lỗi trong thông báo.
+    """
 
 
 def _attach_weight(df: pd.DataFrame, weight: str | None, data_dir: str | None,
                    tag: str = "", _cache: dict | None = None) -> pd.DataFrame:
-    """Return *df* with the table's weights in the hidden column WEIGHT_COL.
+    """Trả về ``df`` kèm trọng số của table trong cột ẩn ``WEIGHT_COL``.
 
-    ``weight`` (datatable.json, table level) names a weight column. It is read
-    from rawdata.csv when that column exists there, otherwise from
-    ``<data_dir>/weights.csv`` joined on ``task_id`` — a separate file, so the
-    weights survive re-ingestion (rawdata.csv is regenerated from QMe data).
-    Every respondent of the table must have a weight ≥ 0 (0 = excluded from
-    every weighted figure but still counted in "Unweighted base").
+    ``weight`` (datatable.json, cấp table) là tên cột trọng số. Đọc từ
+    rawdata.csv nếu cột đó có trong ``df``, nếu không thì đọc từ
+    ``<data_dir>/weights.csv`` và ghép theo ``task_id`` — file riêng nên trọng
+    số không bị mất khi ingest lại (rawdata.csv được sinh lại từ data QMe).
+    Mọi respondent của table phải có weight ≥ 0 (0 = không tính vào mọi số có
+    trọng số nhưng vẫn được đếm ở "Unweighted base"). Được ``TableStep.compute``
+    gọi cho mỗi table item, SAU khi áp filter cấp table (nên chỉ kiểm tra
+    respondent của table đó).
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Data respondent của table (đã lọc theo ``"filter"`` cấp table).
+    weight : str | None
+        Tên cột trọng số (field ``"weight"`` cấp table); None/rỗng = không
+        trọng số → bỏ cột ``WEIGHT_COL`` nếu đã có và trả ``df``.
+    data_dir : str | None
+        Thư mục data chứa weights.csv; None → thư mục hiện tại ``"."``.
+    tag : str
+        Tiền tố cho log/thông báo lỗi (tên table). Mặc định ``""``.
+    _cache : dict | None
+        Cache ``{đường_dẫn_weights.csv: DataFrame}`` dùng chung giữa các table
+        để chỉ đọc file 1 lần (``TableStep.compute`` truyền
+        ``context["_weights_cache"]``). Mặc định None = không cache.
+
+    Returns
+    -------
+    pd.DataFrame
+        Bản sao ``df`` có thêm cột ``WEIGHT_COL`` (float).
+
+    Raises
+    ------
+    WeightConfigError
+        Khi cột không có trong rawdata.csv và weights.csv không tồn tại;
+        weights.csv thiếu cột ``task_id``/cột weight; rawdata không có cột
+        ``task_id``; ``task_id`` trùng trong weights.csv; có respondent weight
+        thiếu/không phải số/âm; hoặc mọi weight đều bằng 0.
     """
     if not weight:
         return df.drop(columns=[WEIGHT_COL]) if WEIGHT_COL in df.columns else df
@@ -289,8 +491,42 @@ def _write_sheet(
     banner_cols: list[BannerColumn],
     blocks: list[StubBlock | RowGroupBlock],
 ) -> "list[int]":
-    """Write one sheet. Returns the first row of every top-level block (same
-    order as *blocks*) — used for the Content sheet's hyperlinks."""
+    """Ghi 1 worksheet của datatable.xlsx (1 table item × 1 sheet trong ``tables[]``).
+
+    Bố cục: dòng 1 title, dòng 2 sub_title, dòng 3 "Cell content" (+ "Weighted
+    by" nếu có trọng số), dòng 4 mô tả sig test (nếu bật), dòng 5 nhãn nhóm
+    banner, các dòng level (banner nhiều cấp), dòng detail (subgroup label),
+    dòng ký tự cột (chỉ khi bật sig), rồi tới các block câu hỏi. Mỗi block: 1
+    dòng header (kiêm dòng Base / "Unweighted base") + các dòng data (percent/
+    group/stat). Sheet ``"count"`` ghi count (đã weight, làm tròn) trừ các dòng
+    stat tính toán (mean/std/se/nps/min/max/median/q1/q3) luôn ghi giá trị.
+    RowGroupBlock và RankingBlock ``rank_dist`` có 1 dòng section navy rồi tới
+    các sub-block; RankingBlock ``any_rank`` render sub-block duy nhất như block
+    thường. Cuối cùng freeze pane tại ô data đầu tiên. Được ``render_xlsx`` gọi.
+
+    Parameters
+    ----------
+    ws : Worksheet
+        Worksheet openpyxl rỗng cần ghi.
+    config : dict
+        Table item trong datatable.json (đọc ``title``, ``sub_title``, ``weight``).
+    table_cfg : dict
+        1 phần tử ``tables[]``: ``cell_content`` (``"count"`` |
+        ``"percentage"``, mặc định ``"percentage"``), ``show_sig`` (mặc định
+        False), ``decimal`` (số chữ số thập phân của %, mặc định 0) và các key
+        sig (``levels``, ``method``...) dùng cho dòng chú thích. Ký tự sig thì
+        đã được tính 1 lần cho mỗi table item (xem ``_sig_config_from_tables``).
+    banner_cols : list[BannerColumn]
+        Các cột banner của table.
+    blocks : list[StubBlock | RowGroupBlock]
+        Các block kết quả từ ``compute_table`` (có thể gồm RankingBlock).
+
+    Returns
+    -------
+    list[int]
+        Dòng đầu tiên của mỗi block cấp cao nhất (cùng thứ tự với ``blocks``) —
+        dùng cho hyperlink ở sheet Content.
+    """
     cell_content = table_cfg.get("cell_content", "percentage")   # "count" | "percentage"
     show_sig     = table_cfg.get("show_sig", False)
     # sig legend comes from the sheet definition (the marks themselves were
@@ -443,7 +679,10 @@ def _write_sheet(
     cur = DATA_START
 
     def _write_block(block: StubBlock, cur: int, is_sub: bool = False) -> int:
-        """Write one StubBlock. Returns updated cur row number."""
+        """Ghi 1 StubBlock bắt đầu từ dòng ``cur``; trả về số dòng ``cur`` đã cập nhật.
+
+        ``is_sub`` = True → header nhạt (sub-block của row_group/ranking); block không có row → không ghi gì.
+        """
         if not block.rows:
             return cur
 
@@ -610,9 +849,24 @@ _HIDEABLE_ROW_TYPES = ("percent", "group")
 
 
 def _drop_zero_rows(blocks: list) -> list:
-    """Remove percent/group rows whose count is 0 in every banner column
-    ("hide_zero_rows": true). Base, stat and formula rows are kept."""
+    """Bỏ các dòng percent/group có count = 0 ở MỌI cột banner.
+
+    Dùng khi table item có ``"hide_zero_rows": true`` (``TableStep.compute``
+    gọi sau ``compute_table``). Dòng base, stat và công thức được giữ nguyên.
+    Đệ quy vào sub_blocks của RowGroupBlock/RankingBlock.
+
+    Parameters
+    ----------
+    blocks : list
+        Các block (StubBlock/RowGroupBlock/RankingBlock); bị sửa tại chỗ.
+
+    Returns
+    -------
+    list
+        Chính ``blocks`` (đã lọc dòng).
+    """
     def _clean(block):
+        """Lọc dòng toàn-0 của ``block`` tại chỗ; với block nhóm thì đệ quy vào từng sub-block."""
         if isinstance(block, (RowGroupBlock, RankingBlock)):
             for sb in block.sub_blocks:
                 _clean(sb)
@@ -628,9 +882,26 @@ def _drop_zero_rows(blocks: list) -> list:
 
 
 def _drop_empty_columns(banner_cols: list[BannerColumn], df: pd.DataFrame) -> list[BannerColumn]:
-    """Remove banner columns with no respondent ("hide_zero_cols": true). The
-    global Total is always kept; letters are not reassigned, so sig marks and
-    "sig_pairs" keep referring to the same columns."""
+    """Bỏ các cột banner không có respondent nào.
+
+    Dùng khi table item có ``"hide_zero_cols": true`` (``TableStep.compute`` gọi
+    sau khi build banner). Cột Total chung (``is_total``) luôn được giữ; ký tự
+    cột KHÔNG được đánh lại, nên ký tự sig và ``"sig_pairs"`` vẫn trỏ đúng các
+    cột cũ.
+
+    Parameters
+    ----------
+    banner_cols : list[BannerColumn]
+        Các cột banner đã build.
+    df : pd.DataFrame
+        Data respondent của table (đã lọc filter cấp table); mask của từng cột
+        được reindex theo ``df.index``.
+
+    Returns
+    -------
+    list[BannerColumn]
+        Các cột còn giữ lại (giữ thứ tự).
+    """
     kept = [bc for bc in banner_cols
             if bc.is_total or bool(bc.mask.reindex(df.index, fill_value=False).any())]
     if len(kept) < len(banner_cols):
@@ -645,15 +916,45 @@ CONTENT_SHEET = "Content"
 
 
 def _block_title(block) -> "tuple[str, str]":
+    """Lấy (mã, nhãn) hiển thị của 1 block cho sheet Content.
+
+    Parameters
+    ----------
+    block : StubBlock | RowGroupBlock | RankingBlock
+        Block cấp cao nhất của 1 table.
+
+    Returns
+    -------
+    tuple[str, str]
+        RowGroupBlock → ``(row_code, row_label)``; block khác →
+        ``(question_code, question_label)``.
+    """
     if isinstance(block, RowGroupBlock):
         return block.row_code, block.row_label
     return block.question_code, block.question_label
 
 
 def _write_content_sheet(ws, entries: list[dict]) -> None:
-    """Index of every table item and question, with one hyperlink per sheet
-    to the question's first row. *entries*: [{"cfg", "blocks",
-    "sheets": [(sheet_name, base_name, block_rows)]}]."""
+    """Ghi sheet "Content": mục lục mọi table item và câu hỏi, mỗi sheet 1 hyperlink tới dòng đầu của câu đó.
+
+    Mỗi table item có 1 dòng tiêu đề (``sub_title`` → ``title`` → ``"Table"``)
+    kèm link tới ô A1 của từng sheet; tiếp theo là 1 dòng / câu hỏi (STT, mã,
+    nhãn, link tới dòng của câu trong từng sheet). Table item không có sheet
+    nào bật thì bỏ qua. Được ``render_xlsx`` gọi sau khi ghi xong mọi sheet.
+
+    Parameters
+    ----------
+    ws : Worksheet
+        Worksheet "Content" (đã tạo ở đầu workbook).
+    entries : list[dict]
+        ``[{"cfg": table_item, "blocks": [...], "sheets": [(sheet_name,
+        base_name, block_rows), ...]}]`` — ``block_rows`` là giá trị trả về
+        của ``_write_sheet``.
+
+    Returns
+    -------
+    None
+    """
     ws.column_dimensions["A"].width = 6
     ws.column_dimensions["B"].width = 24
     ws.column_dimensions["C"].width = 14
@@ -694,12 +995,30 @@ def _write_content_sheet(ws, entries: list[dict]) -> None:
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 def _build_lookup_maps(metadata: dict) -> tuple[dict[str, str], dict[str, dict]]:
-    """Build col_map and q_pos_to_meta from metadata.
+    """Dựng ``col_map`` và ``q_pos_to_meta`` từ metadata.
 
-    col_map maps question reference → actual df column name:
-      - SA / ranking / old semicolon-MA : rawdata_columns[0] (the real df column)
-      - Binary-MA (rawdata_columns len > 1): label kept as-is; callers read
-        q_meta["rawdata_columns"] directly and route per-choice to the right column.
+    Cả 2 map đều có 2 key cho mỗi câu: ``"q{position}"`` và ``label`` của câu
+    (nếu khác). Câu không có ``position`` bị bỏ qua. Được ``TableStep.compute``
+    gọi 1 lần cho data gốc và 1 lần cho mỗi dataset stack được dùng.
+
+    ``col_map`` map tham chiếu câu hỏi → tên cột thật trong df:
+
+    - SA / ranking / MA kiểu cũ (phân cách dấu chấm phẩy): ``rawdata_columns[0]``
+      (cột df thật).
+    - MA binary (``len(rawdata_columns) > 1``): giữ nguyên label; nơi gọi đọc
+      trực tiếp ``q_meta["rawdata_columns"]`` và định tuyến từng choice tới đúng cột.
+
+    Parameters
+    ----------
+    metadata : dict
+        Nội dung metadata.json (đọc ``metadata["questions"]``: ``position``,
+        ``label``, ``answer_type``, ``rawdata_columns``).
+
+    Returns
+    -------
+    tuple[dict[str, str], dict[str, dict]]
+        ``(col_map, q_pos_to_meta)`` — ``q_pos_to_meta`` map tham chiếu câu hỏi
+        → entry metadata của câu đó.
     """
     col_map: dict[str, str] = {}
     q_pos_to_meta: dict[str, dict] = {}
@@ -729,32 +1048,123 @@ def _build_lookup_maps(metadata: dict) -> tuple[dict[str, str], dict[str, dict]]
 # ── Step ───────────────────────────────────────────────────────────────────────
 
 class TableStep(Step):
-    """
-    Context inputs
-    --------------
-    df               : pd.DataFrame
-    metadata         : dict
+    """Bước table của pipeline: datatable.json + rawdata + metadata → bảng chéo,
+    datatable.xlsx và chart_data.json.
+
+    Được ``surveyflow.pipeline.Pipeline`` dùng theo thứ tự ``compute()`` →
+    ``render_xlsx()`` → ``render_chart_data()`` (``run()`` = compute +
+    render_xlsx, giữ cho tương thích ngược). Tách compute/render để caller khác
+    (VD APDP preview/API) có thể chỉ tính rồi đọc ``table_results``, hoặc
+    render xlsx sau từ ``table_results`` đã lưu.
+
+    Context đọc vào (inputs)
+    ------------------------
+    df : pd.DataFrame
+        Rawdata respondent (sau derived variables).
+    metadata : dict
+        Nội dung metadata.json.
     datatable_config : list[dict] | dict
-    output_dir       : str
+        Nội dung datatable.json (mảng table item, hoặc 1 item đơn).
+    output_dir : str
+        Thư mục ghi datatable.xlsx / chart_data.json (thư mục version). Mặc định ``"."``.
+    table_indices : list[int] | None
+        (tuỳ chọn) Chỉ số table item cần tính; None = tất cả.
+    datasets : dict | None
+        (tuỳ chọn) ``{tên: (df, metadata)}`` các dataset stack (derived.json
+        ``"op": "stack"``) cho table item có field ``"dataset"``.
+    data_dir : str | None
+        (tuỳ chọn) Thư mục data chứa weights.csv.
+    lang : str
+        (tuỳ chọn) Ngôn ngữ label, mặc định ``"vi"``.
+    version : str
+        (tuỳ chọn) Version, nhúng vào chart_data.json.
+    _table_computed / table_results
+        Đầu vào của ``render_xlsx`` (xem method đó).
 
-    Context outputs (compute)
-    -------------------------
-    table_results    : list[dict]   JSON-serialisable cross-tab results
-    _table_computed  : list[dict]   raw objects for render_xlsx (internal use)
+    Context ghi ra (compute)
+    ------------------------
+    table_results : list[dict]
+        Kết quả bảng chéo dạng JSON-serialisable.
+    _table_computed : list[dict]
+        Object thô cho ``render_xlsx`` (dùng nội bộ).
+    _custom_defs : dict[str, list]
+        Map ``label → choices`` từ các item ``_custom_defs``.
+    _weights_cache : dict
+        Cache weights.csv đã đọc (dùng nội bộ).
 
-    Context outputs (render_xlsx)
-    -----------------------------
-    datatable_path   : str
+    Context ghi ra (render_xlsx)
+    ----------------------------
+    datatable_path : str
+        Đường dẫn datatable.xlsx.
+
+    Context ghi ra (render_chart_data)
+    ----------------------------------
+    chart_data_path : str
+        Đường dẫn chart_data.json.
     """
 
     def compute(self, context: dict[str, Any]) -> dict[str, Any]:
-        """Compute cross-tabs for selected configs. No file I/O — returns structured data.
+        """Tính bảng chéo cho các table item được chọn. Không ghi file — chỉ trả dữ liệu có cấu trúc.
 
-        Filtering
+        Với mỗi table item kiểu datatable (item không có ``"type"`` coi là
+        ``"datatable"``; bỏ qua item ``_custom_defs`` và type khác như quota):
+
+        1. Chọn data: field ``"dataset"`` → dùng dataset stack tương ứng trong
+           ``context["datasets"]``, ngược lại dùng ``df``/``metadata`` gốc.
+        2. Áp ``"filter"`` cấp table — giới hạn TOÀN BỘ tập respondent của table
+           này (mọi cột banner, kể cả Total trần, VÀ mọi phép tính stub) về 1
+           tập con. Cùng schema ``{"and"/"or"/"question"+"codes"+"op"}`` với
+           choices của ``_custom_defs`` (xem ``banner_builder.eval_filter``), lồng
+           AND/OR tuỳ ý. Nhờ vậy cột "Total" của table appendix theo từng brand
+           chỉ cần là entry trần ``{"label": "Total", "filter": null}`` (Total
+           trần → tự ``is_total=True``, xem ``banner_builder.build_banner``) thay
+           vì phải lặp cách "groups"/"conditions"+"is_total" trên từng cột.
+           ``table_df`` (không phải ``df`` dùng chung) được dùng cho MỌI thứ phía
+           sau trong vòng lặp này — mask banner lẫn tính stub — để index khớp
+           nhau; table item khác trong cùng lần chạy không bị ảnh hưởng (``df``
+           không bao giờ bị sửa).
+        3. Gắn trọng số (``"weight"``, xem ``_attach_weight``) và dựng sig_config
+           (``_sig_config_from_tables``).
+        4. Build banner; nest thêm dòng matrix nếu có ``banner_matrix`` hoặc
+           ``matrix_orientation == "horizontal"`` (lấy câu matrix đầu tiên trong
+           stub, nhóm/ẩn dòng theo ``matrix_rows``; không tìm thấy → cảnh báo);
+           ``hide_zero_cols`` → bỏ cột rỗng.
+        5. ``sig_direction`` (``"rows"`` mặc định: so sánh brand; ``"columns"``:
+           so sánh demographic trong từng brand — đánh ký tự cột riêng theo
+           từng brand).
+        6. ``compute_table`` tính các block; ``hide_zero_rows`` → bỏ dòng toàn 0.
+
+        Lọc table
         ---------
         ``context["table_indices"]`` (list[int] | None)
-            Indices into the datatable_config array to compute.
-            None (default) → compute all configs.
+            Chỉ số trong mảng datatable_config cần tính (chỉ số ngoài khoảng
+            hoặc không phải datatable bị bỏ qua). None (mặc định) → tính tất cả.
+
+        Parameters
+        ----------
+        context : dict[str, Any]
+            Context pipeline. Đọc: ``df``, ``metadata``, ``datatable_config``,
+            ``table_indices``, ``datasets``, ``data_dir``, ``lang``. Ghi:
+            ``_custom_defs``, ``_weights_cache``, ``_table_computed``,
+            ``table_results`` (mỗi item: ``table_index``, ``title``,
+            ``sub_title``, ``banner_cols``, ``blocks``, ``tables``,
+            ``appendix_format`` (mặc định ``"default"``), ``appendix_logo``
+            (mặc định ``"acecook"``), ``is_appendix``, ``stub``).
+
+        Returns
+        -------
+        dict[str, Any]
+            Chính ``context`` đã cập nhật.
+
+        Raises
+        ------
+        ValueError
+            Khi table item tham chiếu ``"dataset"`` không có trong
+            ``context["datasets"]``.
+        WeightConfigError
+            Khi trọng số không hợp lệ (xem ``_attach_weight``).
+        SigConfigError
+            Khi option sig test không hợp lệ (xem ``_sig_config_from_tables``).
         """
         t_compute_start = time.perf_counter()
 
@@ -776,6 +1186,7 @@ class TableStep(Step):
         # Items without a "type" field are treated as "datatable" (backwards compatibility).
         _DATATABLE_TYPES = {"datatable", None}
         def _is_datatable(cfg: dict) -> bool:
+            """True nếu ``cfg`` là table item kiểu datatable (không phải ``_custom_defs``, ``type`` là ``"datatable"`` hoặc không có)."""
             return "_custom_defs" not in cfg and cfg.get("type") in _DATATABLE_TYPES
 
         # Filter to requested indices (preserve original index for reference)
@@ -960,15 +1371,40 @@ class TableStep(Step):
         return context
 
     def render_xlsx(self, context: dict[str, Any]) -> dict[str, Any]:
-        """Write datatable.xlsx.
+        """Ghi datatable.xlsx vào ``context["output_dir"]``.
 
-        Source priority
-        ---------------
-        1. ``_table_computed`` — Python objects produced in the same process by
-           ``compute()``.  Fast: no reconstruction needed.
-        2. ``table_results`` — JSON produced by a prior ``compute()`` call,
-           e.g. loaded from storage in a separate APDP export job.
-           Reconstructed via ``_from_table_results()`` before rendering.
+        Mỗi table item × mỗi sheet đang bật (``enabled`` khác False) trong
+        ``tables`` = 1 worksheet tên ``"{sub_title} - {sheet}"`` (cắt ngắn/đánh
+        số bằng ``_safe_sheet_name``); item không có ``tables`` dùng 1 sheet mặc
+        định ``"Table"`` (percentage, không sig). Sheet "Content" (mục lục có
+        hyperlink) đứng đầu workbook, bật mặc định; bất kỳ table item nào có
+        ``"content_sheet": false`` sẽ tắt nó cho cả workbook. Được pipeline gọi
+        sau ``compute()``.
+
+        Thứ tự ưu tiên nguồn dữ liệu
+        ----------------------------
+        1. ``_table_computed`` — object Python do ``compute()`` tạo trong cùng
+           process. Nhanh: không cần dựng lại.
+        2. ``table_results`` — JSON do 1 lần ``compute()`` trước đó tạo, VD đọc
+           từ storage trong 1 job export APDP riêng. Được dựng lại qua
+           ``_from_table_results()`` trước khi render.
+
+        Parameters
+        ----------
+        context : dict[str, Any]
+            Context pipeline. Đọc: ``_table_computed`` hoặc ``table_results``,
+            ``output_dir`` (mặc định ``"."``, tự tạo nếu chưa có). Ghi:
+            ``datatable_path``.
+
+        Returns
+        -------
+        dict[str, Any]
+            Chính ``context`` đã cập nhật.
+
+        Raises
+        ------
+        ValueError
+            Khi context không có cả ``_table_computed`` lẫn ``table_results``.
         """
         t_render_start = time.perf_counter()
 
@@ -1036,10 +1472,25 @@ class TableStep(Step):
         return context
 
     def render_chart_data(self, context: dict[str, Any]) -> dict[str, Any]:
-        """Write chart_data.json alongside datatable.xlsx.
+        """Ghi chart_data.json cạnh datatable.xlsx.
 
-        Reads ``table_results`` from context (always populated after ``compute()``)
-        and exports a chart-friendly JSON for the PPT generator and other tools.
+        Đọc ``table_results`` từ context (luôn có sau ``compute()``) và xuất JSON
+        dạng sẵn sàng vẽ chart cho bộ sinh PPT (appendix, Workflow D) và các
+        công cụ khác, qua ``chart_data_exporter.export_chart_data``. Không có
+        ``table_results`` → log cảnh báo và bỏ qua. Tên survey lấy từ tên thư
+        mục cha của ``output_dir`` (``output/SURVEY_NAME/vX`` → ``SURVEY_NAME``).
+
+        Parameters
+        ----------
+        context : dict[str, Any]
+            Context pipeline. Đọc: ``table_results``, ``output_dir`` (mặc định
+            ``"."``), ``version`` (mặc định ``""``), ``metadata``, ``lang``
+            (mặc định ``"vi"``). Ghi: ``chart_data_path``.
+
+        Returns
+        -------
+        dict[str, Any]
+            Chính ``context`` đã cập nhật.
         """
         from surveyflow.steps.table.chart_data_exporter import export_chart_data
 
@@ -1067,14 +1518,23 @@ class TableStep(Step):
     # ── JSON → Python object reconstruction ───────────────────────────────────
 
     def _from_table_results(self, table_results: list[dict]) -> list[dict]:
-        """Reconstruct internal computed list from table_results JSON.
+        """Dựng lại danh sách computed nội bộ từ JSON table_results.
 
-        Called by render_xlsx() when _table_computed is absent — i.e. when the
-        APDP export job reads a previously stored table_results.json instead of
-        rerunning compute().
+        Được ``render_xlsx()`` gọi khi không có ``_table_computed`` — tức khi job
+        export APDP đọc table_results.json đã lưu trước đó thay vì chạy lại
+        ``compute()``. Lưu ý ``cfg`` dựng lại chỉ gồm ``title``, ``sub_title``,
+        ``tables`` (các field khác của table item không có trong table_results).
 
-        Returns a list in the same shape as _table_computed so that render_xlsx()
-        can use it without modification.
+        Parameters
+        ----------
+        table_results : list[dict]
+            Giá trị ``context["table_results"]`` do ``compute()`` tạo.
+
+        Returns
+        -------
+        list[dict]
+            Danh sách cùng dạng với ``_table_computed`` (``orig_idx``, ``cfg``,
+            ``banner_cols``, ``blocks``) để ``render_xlsx()`` dùng không cần sửa.
         """
         computed: list[dict] = []
         for item in table_results:
@@ -1095,10 +1555,21 @@ class TableStep(Step):
 
     @staticmethod
     def _bc_from_dict(d: dict) -> BannerColumn:
-        """Reconstruct BannerColumn from to_dict() output.
+        """Dựng lại BannerColumn từ output của ``to_dict()``.
 
-        ``mask`` is set to an empty Series — it is only needed during compute(),
-        not during rendering, so this is safe for render_xlsx() use.
+        ``mask`` được đặt là Series rỗng — mask chỉ cần trong ``compute()``,
+        không cần khi render, nên an toàn cho ``render_xlsx()``. Các field liên
+        quan matrix row (``matrix_row_code``...) không được khôi phục.
+
+        Parameters
+        ----------
+        d : dict
+            Dict banner column: ``group_label``, ``label`` (→ subgroup_label),
+            ``letter``, ``is_total``, ``level_labels``, ``from_total``.
+
+        Returns
+        -------
+        BannerColumn
         """
         return BannerColumn(
             group_label    = d.get("group_label", ""),
@@ -1112,7 +1583,21 @@ class TableStep(Step):
 
     @staticmethod
     def _row_from_dict(d: dict) -> StubRow:
-        """Reconstruct StubRow from to_dict() array format → internal dict format."""
+        """Dựng lại StubRow từ format mảng của ``to_dict()`` → format dict nội bộ.
+
+        ``values``/``counts``/``sig_marks`` dạng mảng theo cột được đổi thành
+        dict ``{chỉ_số_cột: giá_trị}``; count nguyên giữ kiểu int; sig mark rỗng bị bỏ.
+
+        Parameters
+        ----------
+        d : dict
+            Dict row: ``label``, ``row_type`` (mặc định ``"percent"``), ``code``,
+            ``values``, ``counts``, ``sig_marks``.
+
+        Returns
+        -------
+        StubRow
+        """
         values_arr = d.get("values", [])
         counts_arr = d.get("counts", [])
         sig_arr    = d.get("sig_marks", [])
@@ -1128,7 +1613,17 @@ class TableStep(Step):
 
     @staticmethod
     def _stub_from_dict(d: dict) -> StubBlock:
-        """Reconstruct StubBlock from to_dict() output."""
+        """Dựng lại StubBlock từ output của ``to_dict()``.
+
+        Parameters
+        ----------
+        d : dict
+            Dict block: ``question``, ``label``, ``answer_type``, ``rows``.
+
+        Returns
+        -------
+        StubBlock
+        """
         return StubBlock(
             question_code  = d.get("question", ""),
             question_label = d.get("label", ""),
@@ -1138,12 +1633,22 @@ class TableStep(Step):
 
     @staticmethod
     def _block_from_dict(d: dict) -> StubBlock | RowGroupBlock | RankingBlock:
-        """Reconstruct the correct block type from to_dict() output.
+        """Dựng lại đúng loại block từ output của ``to_dict()``.
 
-        Dispatches on ``d["type"]``:
-          "stub"      → StubBlock
-          "row_group" → RowGroupBlock  (sub_blocks → StubBlock list)
-          "ranking"   → RankingBlock   (sub_blocks → StubBlock list)
+        Phân nhánh theo ``d["type"]`` (mặc định ``"stub"``):
+
+        - ``"stub"``      → StubBlock
+        - ``"row_group"`` → RowGroupBlock  (sub_blocks → list StubBlock)
+        - ``"ranking"``   → RankingBlock   (sub_blocks → list StubBlock; ``mode`` mặc định ``"rank_dist"``)
+
+        Parameters
+        ----------
+        d : dict
+            Dict block đã serialize.
+
+        Returns
+        -------
+        StubBlock | RowGroupBlock | RankingBlock
         """
         btype = d.get("type", "stub")
         if btype == "row_group":
@@ -1164,7 +1669,18 @@ class TableStep(Step):
         return TableStep._stub_from_dict(d)
 
     def run(self, context: dict[str, Any]) -> dict[str, Any]:
-        """Backward-compatible: compute + render_xlsx in one call."""
+        """Giữ tương thích ngược: chạy ``compute()`` + ``render_xlsx()`` trong 1 lần gọi (không xuất chart_data.json).
+
+        Parameters
+        ----------
+        context : dict[str, Any]
+            Context pipeline (xem docstring class để biết key đọc/ghi).
+
+        Returns
+        -------
+        dict[str, Any]
+            ``context`` đã có ``table_results``, ``_table_computed``, ``datatable_path``.
+        """
         context = self.compute(context)
         context = self.render_xlsx(context)
         return context

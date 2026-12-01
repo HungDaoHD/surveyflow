@@ -1,19 +1,22 @@
-"""QMe MCP client — thin async wrapper around the MCP SDK (streamable HTTP).
+"""QMe MCP client — lớp bọc mỏng (async) quanh MCP SDK (transport streamable HTTP).
 
-Usage
------
+Dùng để gọi các tool MCP của QMe (definition, rows, export CSV) từ Python, thường
+được truyền vào ``FetchStep`` qua ``context["client"]``.
+
+Usage (cách dùng)
+-----------------
     from surveyflow.steps.fetch.client import QMeClient
 
     client = QMeClient(url, access_token)
     definition = client.get_survey_definition(survey_id)
 
-The client is **stateless with respect to auth** — it receives a plain bearer
-token at construction time and never refreshes it.  Token acquisition and
-refresh logic belongs to the calling application (e.g. ``main.py`` or APDP).
+Client **không giữ trạng thái xác thực** — chỉ nhận 1 bearer token khi khởi tạo và
+không bao giờ tự refresh. Việc lấy/refresh token thuộc về ứng dụng gọi (VD
+``main.py`` hoặc APDP).
 
-Duck-type compatibility
------------------------
-``QMeClient`` satisfies the interface expected by ``FetchStep``:
+Duck-type compatibility (tương thích duck-typing)
+-------------------------------------------------
+``QMeClient`` thoả interface mà ``FetchStep`` yêu cầu:
 
     client.get_survey_definition(survey_id)
     client.get_survey_rows(survey_id, date_from, date_to,
@@ -31,28 +34,75 @@ from typing import Any
 
 
 class QMeClient:
-    """QMe MCP client using the official MCP SDK (streamable HTTP transport).
+    """QMe MCP client dùng MCP SDK chính thức (transport streamable HTTP).
+
+    Mỗi method public tự mở 1 kết nối + 1 ``ClientSession`` riêng (qua
+    ``asyncio.run``). Các method ``fetch_export`` / ``fetch_rows`` / ``export_csv``
+    gộp nhiều lời gọi tool vào **1** session để giảm overhead ``initialize()``.
+    Cần package ``mcp`` (import lúc gọi).
 
     Parameters
     ----------
-    url:
-        Base URL of the QMe MCP endpoint, e.g.
-        ``"https://retail.qand.me/api/mcp"``.
-    access_token:
-        Bearer token for the current session.  The caller is responsible for
-        providing a valid token and handling expiry / re-login.
+    url : str
+        Base URL của endpoint QMe MCP, VD ``"https://retail.qand.me/api/mcp"``.
+    access_token : str
+        Bearer token cho session hiện tại. Phía gọi chịu trách nhiệm cung cấp token
+        hợp lệ và xử lý hết hạn / đăng nhập lại.
     """
 
     def __init__(self, url: str, access_token: str) -> None:
+        """Lưu URL endpoint và bearer token (không kết nối ngay).
+
+        Parameters
+        ----------
+        url : str
+            Base URL của endpoint QMe MCP (lưu vào ``self.url``).
+        access_token : str
+            Bearer token (lưu vào ``self.token``, gửi trong header ``Authorization``).
+        """
         self.url   = url
         self.token = access_token
 
     # ── low-level transport ───────────────────────────────────────────────────
 
     def _call(self, tool_name: str, arguments: dict) -> Any:
+        """Gọi đồng bộ 1 tool MCP (mỗi lần gọi mở 1 session mới) và trả kết quả đã parse.
+
+        Được các method ``get_survey_*`` / ``prepare_survey_data_file`` /
+        ``read_survey_data_file`` dùng. Không gọi được khi đang ở trong 1 event loop
+        đang chạy (dùng ``asyncio.run``).
+
+        Parameters
+        ----------
+        tool_name : str
+            Tên tool MCP, VD ``"get_survey_definition"``.
+        arguments : dict
+            Tham số truyền cho tool.
+
+        Returns
+        -------
+        Any
+            Kết quả của ``_call_async``.
+        """
         return asyncio.run(self._call_async(tool_name, arguments))
 
     async def _call_async(self, tool_name: str, arguments: dict) -> Any:
+        """Bản async của ``_call``: mở kết nối + session, ``initialize()``, gọi tool, parse kết quả.
+
+        Parameters
+        ----------
+        tool_name : str
+            Tên tool MCP.
+        arguments : dict
+            Tham số truyền cho tool.
+
+        Returns
+        -------
+        Any
+            Nếu phần content đầu tiên có ``text``: JSON đã parse (dict/list), hoặc chính
+            chuỗi text nếu không parse được JSON. Không có text → trả nguyên object
+            result của MCP SDK.
+        """
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
 
@@ -71,7 +121,26 @@ class QMeClient:
 
     @staticmethod
     async def _tool(session: Any, tool_name: str, arguments: dict) -> Any:
-        """Call *tool_name* on an already-initialised *session* and parse the result."""
+        """Gọi *tool_name* trên 1 *session* đã ``initialize()`` sẵn và parse kết quả.
+
+        Dùng bên trong các luồng 1-session (``_fetch_export_async``,
+        ``_fetch_rows_async``, ``_export_csv_async``).
+
+        Parameters
+        ----------
+        session : Any
+            ``mcp.ClientSession`` đã khởi tạo.
+        tool_name : str
+            Tên tool MCP.
+        arguments : dict
+            Tham số truyền cho tool.
+
+        Returns
+        -------
+        Any
+            JSON đã parse từ text content đầu tiên; chuỗi text nếu không phải JSON;
+            hoặc object result của MCP SDK nếu không có text content.
+        """
         result = await session.call_tool(tool_name, arguments)
         if result.content and hasattr(result.content[0], "text"):
             try:
@@ -88,11 +157,30 @@ class QMeClient:
         force_refresh: bool = True,
         chunk_limit: int = 500,
     ) -> tuple[dict, str]:
-        """One session: ``get_survey_definition`` + prepare + poll + read chunks.
+        """Trong 1 session: ``get_survey_definition`` + prepare + poll + đọc các chunk CSV.
 
-        Returns ``(definition_dict, csv_text)``.
-        Eliminates the extra ``session.initialize()`` call that the legacy path
-        needs when fetching definition separately from the export workflow.
+        Bỏ được lần ``session.initialize()`` thừa mà đường legacy phải tốn khi lấy
+        definition tách riêng khỏi luồng export. (``FetchStep`` hiện dùng
+        ``export_csv`` chứ không gọi method này.)
+
+        Parameters
+        ----------
+        survey_id : int
+            QMe survey ID.
+        force_refresh : bool, optional
+            ``True`` (mặc định) → ép tạo job export mới thay vì dùng cache.
+        chunk_limit : int, optional
+            Số dòng mỗi chunk khi đọc CSV, mặc định 500.
+
+        Returns
+        -------
+        tuple[dict, str]
+            ``(definition_dict, csv_text)``.
+
+        Raises
+        ------
+        RuntimeError
+            Không có ``job_id``, job lỗi, hoặc job chưa ready sau 120 lần poll.
         """
         return asyncio.run(
             self._fetch_export_async(survey_id, force_refresh, chunk_limit)
@@ -106,6 +194,37 @@ class QMeClient:
         max_poll: int = 120,
         max_sleep: int = 60,
     ) -> tuple[dict, str]:
+        """Bản async của ``fetch_export``: definition + prepare + poll + đọc chunk trong 1 session.
+
+        Đọc chunk tối đa 2000 lần, dừng khi ``pagination.has_more`` false hoặc chunk
+        là chuỗi thuần / dạng không nhận diện được. Xử lý các dạng chunk: ``csv`` /
+        ``content`` (text), ``rows`` là list chuỗi, list mảng hoặc list dict (dict chỉ
+        ghi header ở offset 0).
+
+        Parameters
+        ----------
+        survey_id : int
+            QMe survey ID.
+        force_refresh : bool, optional
+            Ép tạo job export mới, mặc định ``True``.
+        chunk_limit : int, optional
+            Số dòng mỗi chunk, mặc định 500.
+        max_poll : int, optional
+            Số lần poll trạng thái job tối đa, mặc định 120.
+        max_sleep : int, optional
+            Số giây chờ tối đa giữa 2 lần poll (``retry_after_seconds`` bị chặn trên
+            bởi giá trị này; mặc định của server là 5), mặc định 60.
+
+        Returns
+        -------
+        tuple[dict, str]
+            ``(definition_dict, csv_text)``.
+
+        Raises
+        ------
+        RuntimeError
+            Không có ``job_id``, job có status ``"error"``, hoặc hết ``max_poll``.
+        """
         import asyncio as _aio
         import csv as _csv
         import io as _io
@@ -220,11 +339,29 @@ class QMeClient:
         limit: int = 200,
         profile_status: list | None = None,
     ) -> tuple[dict, list[dict]]:
-        """One session: ``get_survey_definition`` + all ``get_survey_rows`` pages.
+        """Trong 1 session: ``get_survey_definition`` + mọi trang ``get_survey_rows``.
 
-        Returns ``(definition_dict, rows_pages)``.
-        Eliminates N extra ``session.initialize()`` calls (one per page) that
-        the legacy per-call path incurs.
+        Bỏ được N lần ``session.initialize()`` thừa (mỗi trang 1 lần) của đường
+        legacy gọi từng tool. ``FetchStep._fetch_rows`` dùng method này khi client có.
+
+        Parameters
+        ----------
+        survey_id : int
+            QMe survey ID.
+        date_from : str, optional
+            Ngày bắt đầu lọc (YYYY-MM-DD), mặc định ``"2020-01-01"``.
+        date_to : str, optional
+            Ngày kết thúc lọc (YYYY-MM-DD), mặc định ``"2030-12-31"``.
+        limit : int, optional
+            Số dòng mỗi trang, mặc định 200.
+        profile_status : list | None, optional
+            Lọc theo trạng thái profile (VD ``["approved"]``); ``None`` (mặc định) →
+            không gửi tham số này, dùng mặc định của server.
+
+        Returns
+        -------
+        tuple[dict, list[dict]]
+            ``(definition_dict, rows_pages)``.
         """
         return asyncio.run(
             self._fetch_rows_async(survey_id, date_from, date_to, limit, profile_status)
@@ -239,6 +376,31 @@ class QMeClient:
         profile_status: list | None = None,
         max_pages: int = 500,
     ) -> tuple[dict, list[dict]]:
+        """Bản async của ``fetch_rows``: lấy definition rồi lật trang ``get_survey_rows`` (``format="code"``).
+
+        Dừng khi ``pagination.has_more`` false, khi trang trả 0 dòng (log warning),
+        hoặc khi đạt ``max_pages`` (log warning). Offset tăng theo số dòng thực nhận.
+
+        Parameters
+        ----------
+        survey_id : int
+            QMe survey ID.
+        date_from : str, optional
+            Ngày bắt đầu (YYYY-MM-DD), mặc định ``"2020-01-01"``.
+        date_to : str, optional
+            Ngày kết thúc (YYYY-MM-DD), mặc định ``"2030-12-31"``.
+        limit : int, optional
+            Số dòng mỗi trang, mặc định 200.
+        profile_status : list | None, optional
+            Lọc trạng thái profile; ``None`` → không gửi tham số.
+        max_pages : int, optional
+            Số trang tối đa, mặc định 500.
+
+        Returns
+        -------
+        tuple[dict, list[dict]]
+            ``(definition_dict, rows_pages)``.
+        """
         import logging as _log
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
@@ -298,18 +460,35 @@ class QMeClient:
         force_refresh: bool = False,
         chunk_limit: int = 500,
     ) -> str:
-        """Prepare + poll + read all chunks in **one** MCP session.
+        """Prepare + poll + đọc mọi chunk CSV trong **một** MCP session.
 
-        The legacy approach opens a new ``ClientSession`` (and calls
-        ``session.initialize()``) for every individual tool call — prepare,
-        each poll, each chunk read.  For large surveys that take tens of
-        poll cycles and dozens of chunk reads this accumulates to hundreds of
-        seconds of overhead and triggers the 600 s stale-connection guard.
+        Cách legacy mở 1 ``ClientSession`` mới (và gọi ``session.initialize()``) cho
+        từng lời gọi tool — prepare, mỗi lần poll, mỗi lần đọc chunk. Với survey lớn
+        cần hàng chục lần poll và hàng chục chunk, overhead cộng dồn lên tới hàng trăm
+        giây và kích hoạt cơ chế chặn kết nối cũ 600 giây.
 
-        This method keeps the transport open for the entire export workflow,
-        eliminating the per-call ``initialize()`` cost.
+        Method này giữ transport mở cho toàn bộ luồng export, bỏ được chi phí
+        ``initialize()`` mỗi lần gọi. ``FetchStep._fetch_export`` dùng method này khi
+        client có.
 
-        Returns the assembled CSV text (UTF-8, no BOM).
+        Parameters
+        ----------
+        survey_id : int
+            QMe survey ID.
+        force_refresh : bool, optional
+            ``True`` → ép tạo job export mới; ``False`` (mặc định) → dùng cache TTL.
+        chunk_limit : int, optional
+            Số dòng mỗi chunk khi phải đọc theo chunk, mặc định 500.
+
+        Returns
+        -------
+        str
+            Text CSV đã ghép (UTF-8, không BOM).
+
+        Raises
+        ------
+        RuntimeError
+            Không có ``job_id``, job lỗi, hoặc job chưa ready sau 120 lần poll.
         """
         return asyncio.run(
             self._export_csv_async(survey_id, force_refresh, chunk_limit)
@@ -323,6 +502,38 @@ class QMeClient:
         max_poll: int = 120,
         max_sleep: int = 60,
     ) -> str:
+        """Bản async của ``export_csv``.
+
+        Sau khi job ready, ưu tiên tải trực tiếp file data (1 HTTP request qua
+        ``httpx``) nếu response có ``files`` với ``role == "data"`` và URL là https
+        cùng host với endpoint MCP (chặn SSRF; host lạ → bỏ qua, log warning). Tải
+        lỗi → log chỉ loại lỗi / HTTP status (không log exception đầy đủ để tránh lộ
+        header Authorization) rồi quay về đọc chunk qua ``read_survey_data_file``
+        (tối đa 2000 chunk, dừng khi ``has_more`` false).
+
+        Parameters
+        ----------
+        survey_id : int
+            QMe survey ID.
+        force_refresh : bool, optional
+            Ép tạo job export mới, mặc định ``False``.
+        chunk_limit : int, optional
+            Số dòng mỗi chunk, mặc định 500.
+        max_poll : int, optional
+            Số lần poll tối đa, mặc định 120.
+        max_sleep : int, optional
+            Số giây chờ tối đa giữa 2 lần poll, mặc định 60.
+
+        Returns
+        -------
+        str
+            Text CSV đã ghép.
+
+        Raises
+        ------
+        RuntimeError
+            Không có ``job_id``, job có status ``"error"``, hoặc hết ``max_poll``.
+        """
         import asyncio as _aio
         import csv as _csv
         import io as _io
@@ -475,9 +686,23 @@ class QMeClient:
         return "".join(parts)
 
     def list_tools(self) -> list:
+        """Liệt kê các tool MCP mà server QMe cung cấp (dùng để debug / kiểm tra kết nối).
+
+        Returns
+        -------
+        list
+            Danh sách object tool của MCP SDK (có ``name``, ``description``, ...).
+        """
         return asyncio.run(self._list_tools_async())
 
     async def _list_tools_async(self) -> list:
+        """Bản async của ``list_tools``: mở session, ``initialize()`` rồi ``list_tools()``.
+
+        Returns
+        -------
+        list
+            ``result.tools`` của MCP SDK.
+        """
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
 
@@ -491,6 +716,18 @@ class QMeClient:
     # ── QMe tools ─────────────────────────────────────────────────────────────
 
     def get_survey_definition(self, survey_id: int) -> dict:
+        """Gọi tool ``get_survey_definition`` — lấy định nghĩa survey (câu hỏi, lựa chọn, điều kiện).
+
+        Parameters
+        ----------
+        survey_id : int
+            QMe survey ID.
+
+        Returns
+        -------
+        dict
+            Response đã parse (nội dung lưu thành ``mcp/definition.json``).
+        """
         return self._call("get_survey_definition", {"survey_id": survey_id})
 
     def get_survey_rows(self, survey_id: int,
@@ -500,6 +737,30 @@ class QMeClient:
                         limit: int = 200,
                         format: str = "code",
                         profile_status: list | None = None) -> dict:
+        """Gọi tool ``get_survey_rows`` — lấy 1 trang dữ liệu trả lời (chế độ rows cũ).
+
+        Parameters
+        ----------
+        survey_id : int
+            QMe survey ID.
+        date_from : str, optional
+            Ngày bắt đầu (YYYY-MM-DD), mặc định ``"2020-01-01"``.
+        date_to : str, optional
+            Ngày kết thúc (YYYY-MM-DD), mặc định ``"2030-12-31"``.
+        offset : int, optional
+            Vị trí dòng bắt đầu của trang, mặc định 0.
+        limit : int, optional
+            Số dòng mỗi trang, mặc định 200.
+        format : str, optional
+            ``"code"`` (mặc định, trả mã lựa chọn) hoặc ``"text"``.
+        profile_status : list | None, optional
+            Lọc trạng thái profile; ``None`` (mặc định) → không gửi tham số.
+
+        Returns
+        -------
+        dict
+            Response 1 trang (có ``rows`` và ``pagination``).
+        """
         args: dict = {
             "survey_id": survey_id,
             "date_from": date_from,
@@ -515,7 +776,22 @@ class QMeClient:
     def prepare_survey_data_file(self, survey_id: int,
                                   format: str = "code",
                                   force_refresh: bool = False) -> dict:
-        """Trigger async CSV export. Returns ``{job_id, status, …}``."""
+        """Gọi tool ``prepare_survey_data_file`` — kích hoạt job export CSV bất đồng bộ.
+
+        Parameters
+        ----------
+        survey_id : int
+            QMe survey ID.
+        format : str, optional
+            ``"code"`` (mặc định) hoặc ``"text"``.
+        force_refresh : bool, optional
+            ``True`` → ép tạo file mới; ``False`` (mặc định) → dùng cache TTL.
+
+        Returns
+        -------
+        dict
+            ``{job_id, status, expires_at, files, ...}``.
+        """
         return self._call("prepare_survey_data_file", {
             "survey_id":     survey_id,
             "format":        format,
@@ -523,14 +799,42 @@ class QMeClient:
         })
 
     def get_survey_data_file_status(self, job_id: int) -> dict:
-        """Poll export job. Returns ``{status, retry_after_seconds, …}``."""
+        """Gọi tool ``get_survey_data_file_status`` — kiểm tra trạng thái job export.
+
+        Parameters
+        ----------
+        job_id : int
+            ID job từ ``prepare_survey_data_file``.
+
+        Returns
+        -------
+        dict
+            ``{status ("pending"|"processing"|"ready"|"error"), retry_after_seconds, ...}``.
+        """
         return self._call("get_survey_data_file_status", {"job_id": job_id})
 
     def read_survey_data_file(self, job_id: int,
                                file: str = "data",
                                offset: int = 0,
                                limit: int = 500) -> dict:
-        """Read one chunk of the prepared CSV. Returns ``{rows/csv, pagination}``."""
+        """Gọi tool ``read_survey_data_file`` — đọc 1 chunk của file CSV đã chuẩn bị.
+
+        Parameters
+        ----------
+        job_id : int
+            ID job từ ``prepare_survey_data_file``.
+        file : str, optional
+            ``"data"`` (mặc định) hoặc ``"definition"``.
+        offset : int, optional
+            Vị trí dòng bắt đầu, mặc định 0.
+        limit : int, optional
+            Số dòng của chunk, mặc định 500.
+
+        Returns
+        -------
+        dict
+            ``{rows/csv, pagination: {has_more, next_offset, rows_remaining}}``.
+        """
         return self._call("read_survey_data_file", {
             "job_id": job_id,
             "file":   file,

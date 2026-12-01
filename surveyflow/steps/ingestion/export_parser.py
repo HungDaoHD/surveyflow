@@ -1,4 +1,21 @@
-"""Parse data_export.csv (prepare_survey_data_file) → rawdata.csv + annotated metadata."""
+"""Parse data_export.csv (prepare_survey_data_file) → rawdata.csv + metadata đã annotate.
+
+Đây là đường ingestion **export** (đường chuẩn hiện nay). Input là file
+``data_export.csv`` định dạng QMe (vài dòng tiêu đề, dòng header có ô đầu ``"Approve"``,
+các dòng chú thích sub-label/kind, rồi tới các dòng data). Thứ tự gọi trong
+``IngestionStep._run_export``:
+
+1. ``parse_export_csv``          : file CSV → DataFrame sạch (header đã vá multiplenumber,
+   cột FT reply/AI-probing đã được đặt tên).
+2. ``patch_metadata``            : thêm ``system_columns``, bỏ câu thông tin cá nhân.
+3. ``convert_export_to_rawdata`` : chọn/sắp xếp cột theo label metadata, mã hoá MA nhị phân.
+4. ``recode_area_questions``     : recode câu khu vực (text tỉnh → mã QMe).
+5. ``annotate_rawdata_columns``  : ghi ``rawdata_columns`` / ``rawdata_other_columns``
+   vào metadata.json.
+6. ``rename_matrix_columns``     : đổi tên cột matrix ``A6_08`` → ``A6_r8``.
+
+Các cột thông tin cá nhân (``PERSONAL_COLS``) luôn bị loại khỏi rawdata.csv.
+"""
 
 from __future__ import annotations
 
@@ -33,12 +50,25 @@ PERSONAL_COLS: set[str] = {
 # ── Column-classification helpers ────────────────────────────────────────────
 
 def is_other_col(col: str, label: str) -> bool:
-    """True if *col* is an open-ended 'other' column for *label*.
+    """Trả về True nếu *col* là cột mở "other" (other_text) của câu có *label*.
 
-    The suffix after the label must end with ``_o{digits}``; any characters
-    between the label and ``_o{digits}`` must be only underscores / digits
-    (e.g. a row-code like ``_01``).  This prevents a column like
-    ``TVC_aware_source_o9`` from being claimed by label ``TVC_aware``.
+    Phần hậu tố sau label phải kết thúc bằng ``_o{digits}``; mọi ký tự nằm giữa label
+    và ``_o{digits}`` chỉ được là dấu gạch dưới / chữ số (VD row-code ``_01``). Quy tắc
+    này ngăn 1 cột như ``TVC_aware_source_o9`` bị label ``TVC_aware`` nhận nhầm.
+
+    Được ``convert_export_to_rawdata`` và ``annotate_rawdata_columns`` dùng để tách cột
+    thường và cột other.
+
+    Parameters
+    ----------
+    col : str
+        Tên cột trong export/rawdata (giả định đã bắt đầu bằng *label*).
+    label : str
+        Label câu hỏi (field ``label`` trong metadata).
+
+    Returns
+    -------
+    bool
     """
     suffix = col[len(label):]
     m = re.search(r"_o(\d+)$", suffix)
@@ -49,9 +79,24 @@ def is_other_col(col: str, label: str) -> bool:
 
 
 def row_num_from_col(col: str, parent_label: str) -> int | None:
-    """Extract the leading row number from a column suffix after *parent_label*.
+    """Lấy số row đứng đầu trong phần hậu tố của cột sau *parent_label*.
 
     ``'Foo_01'`` → 1,  ``'Foo_01_3'`` → 1,  ``'Foo_01_o5'`` → 1,  ``'Foo'`` → None
+
+    Dùng để gom cột câu matrix theo row (mã hoá Matrix_MA, gán ``rawdata_columns``
+    cho từng sub-question).
+
+    Parameters
+    ----------
+    col : str
+        Tên cột.
+    parent_label : str
+        Label câu matrix cha.
+
+    Returns
+    -------
+    int | None
+        Số row, hoặc None nếu hậu tố không bắt đầu bằng ``_{digits}``.
     """
     suffix = col[len(parent_label):]
     m = re.match(r"_(\d+)", suffix)
@@ -59,11 +104,23 @@ def row_num_from_col(col: str, parent_label: str) -> int | None:
 
 
 def _encode_ma_group(df, cols: list) -> None:
-    """In-place binary-MA encoding for a group of choice columns.
+    """Mã hoá MA nhị phân (in-place) cho 1 nhóm cột lựa chọn.
 
-    Rule: if ANY column in the group is non-null for a row → fill NaN → 0
-          (respondent answered the question but did not select this choice).
-          If ALL columns are null → keep as NaN (respondent skipped entirely).
+    Quy tắc: nếu BẤT KỲ cột nào trong nhóm khác null ở 1 dòng → điền NaN → 0
+             (respondent có trả lời câu nhưng không chọn lựa chọn này).
+             Nếu TẤT CẢ cột đều null → giữ NaN (respondent bị skip cả câu).
+    Giá trị được ép sang số (``pd.to_numeric(errors="coerce")``) trước khi xét.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        DataFrame rawdata, bị sửa in-place.
+    cols : list
+        Tên các cột lựa chọn của 1 câu MA (hoặc 1 row của Matrix_MA).
+
+    Returns
+    -------
+    None
     """
     import numpy as np
     import pandas as pd
@@ -81,29 +138,40 @@ _SUB_IDX_RE = re.compile(r"^Q\d+_(\d+)$")
 
 
 def _patch_multiplenumber_headers(header: list, sub_labels: list) -> list:
-    """Rename multiplenumber group columns so each choice gets its own label.
+    """Đổi tên các cột của nhóm multiplenumber để mỗi lựa chọn có label riêng.
 
-    In data_export.csv a multiplenumber question (e.g. D2 with 2 choices)
-    appears as:
+    Trong data_export.csv, 1 câu multiplenumber (VD D2 có 2 lựa chọn) xuất hiện dạng:
       header:    ['D2',    '',      ...]
       sub-label: ['Q25_1', 'Q25_2', ...]
 
-    This renames them to ['D2_n1', 'D2_n2', ...] so all choice columns are
-    preserved.  Detection rule: a non-empty header column has sub-label
-    ``Q{n}_1`` and the following columns have empty headers with sub-labels
-    ``Q{n}_2``, ``Q{n}_3``, … (same Q-base).
+    Hàm đổi tên thành ['D2_n1', 'D2_n2', ...] để giữ lại đủ mọi cột lựa chọn (nếu không
+    các cột header rỗng sẽ bị bỏ). Quy tắc nhận diện: 1 cột header khác rỗng có
+    sub-label ``Q{n}_1`` và các cột ngay sau có header rỗng với sub-label ``Q{n}_2``,
+    ``Q{n}_3``, … (cùng Q-base). Nhóm chỉ có 1 cột thì không đổi tên.
 
-    The ``n`` marker (rather than a bare ``{label}_{k}`` suffix) exists to
-    avoid a real collision found in production data: a multiplenumber
-    question's own category-1 column (e.g. ``D5_1``) can end up with the
-    exact same name as a completely different, separately-labeled question
-    (a survey literally had both "D5" — category 1 named "D5_1" — AND an
-    unrelated question whose own label IS "D5_1"). ``annotate_rawdata_columns``
-    then misattributed that column to the wrong question via longest-label-
-    wins exact match. No real QMe question label naturally looks like
-    ``D5_n1``, so this suffix can't collide the same way. ``_ma_col_map``
-    (banner_builder.py) strips the ``n`` back off when mapping a column to
-    its choice code.
+    Dấu ``n`` (thay vì hậu tố trần ``{label}_{k}``) tồn tại để tránh 1 va chạm có thật
+    trong data production: cột category-1 của 1 câu multiplenumber (VD ``D5_1``) có thể
+    trùng tên y hệt với 1 câu hoàn toàn khác có label riêng (1 survey thực sự có cả "D5"
+    — category 1 tên "D5_1" — LẪN 1 câu không liên quan có label chính là "D5_1").
+    Khi đó ``annotate_rawdata_columns`` gán nhầm cột đó cho câu sai qua cơ chế
+    longest-label-wins khớp chính xác. Không label QMe thật nào tự nhiên có dạng
+    ``D5_n1``, nên hậu tố này không thể va chạm theo cách tương tự. ``_ma_col_map``
+    (banner_builder.py) bỏ chữ ``n`` khi map cột về code lựa chọn.
+
+    Được ``parse_export_csv`` gọi.
+
+    Parameters
+    ----------
+    header : list
+        Dòng header thô (tách theo dấu phẩy).
+    sub_labels : list
+        Dòng sub-label (chứa ``Q{n}_{k}``) ngay sau header; có thể rỗng (khi đó không
+        đổi gì).
+
+    Returns
+    -------
+    list
+        Bản sao header đã vá.
     """
     patched = list(header)
     i = 0
@@ -138,18 +206,35 @@ _REPLY_RE = re.compile(r"^\s*Reply\s*\d+", re.IGNORECASE)
 
 def _name_reply_probing_columns(raw_header: list, header: list,
                                 sub_row: list, kind_row: list) -> list:
-    """Give a name to the extra, header-less columns of FT questions, which
-    would otherwise be dropped:
+    """Đặt tên cho các cột phụ không có header của câu FT (nếu không sẽ bị bỏ).
 
-    * "Reply n - …" columns (an FT with several reply boxes) → ``<Q>_Reply_1``,
-      ``<Q>_Reply_2``… in column order;
-    * AI-probing FT: the "Initial comment" column → ``<Q>_Initial_comment``
-      (the question's own column is the final "Content"); the other probing
-      columns (questionnaire, probing turns, summary) stay unnamed/dropped.
+    * Cột "Reply n - …" (FT có nhiều ô trả lời) → ``<Q>_Reply_1``, ``<Q>_Reply_2``…
+      theo thứ tự cột;
+    * FT có AI-probing: cột "Initial comment" → ``<Q>_Initial_comment`` (cột của chính
+      câu hỏi là cột "Content" cuối cùng); các cột probing khác (questionnaire, các lượt
+      probing, summary) vẫn không tên / bị bỏ.
 
-    ``<Q>`` is the nearest non-empty header to the left. Columns of
-    personal-info headers (PERSONAL_COLS) are never named, so they stay out
-    of rawdata as before.
+    ``<Q>`` là header khác rỗng gần nhất bên trái. Cột thuộc header thông tin cá nhân
+    (PERSONAL_COLS) không bao giờ được đặt tên, nên vẫn nằm ngoài rawdata như trước.
+    Tên đã tồn tại thì không gán lại. Được ``parse_export_csv`` gọi khi có ≥2 dòng chú
+    thích giữa header và data.
+
+    Parameters
+    ----------
+    raw_header : list
+        Dòng header thô (chưa vá multiplenumber) — dùng để xác định ``<Q>``.
+    header : list
+        Header đã vá multiplenumber; chỉ các ô còn rỗng mới được đặt tên.
+    sub_row : list
+        Dòng chú thích thứ 1 (sub-label, VD ``"Reply 1 - …"``).
+    kind_row : list
+        Dòng chú thích thứ 2 (loại cột, VD ``"Content"``, ``"Images"``,
+        ``"Initial comment"``).
+
+    Returns
+    -------
+    list
+        Bản sao ``header`` đã bổ sung tên.
     """
     out = list(header)
     used = set(h for h in out if h)
@@ -183,11 +268,20 @@ def _name_reply_probing_columns(raw_header: list, header: list,
 # ── Step 1: parse raw export CSV ─────────────────────────────────────────────
 
 def _find_header_idx(lines: list) -> int:
-    """Return the 0-indexed line number of the column header row.
+    """Trả về số dòng (đánh từ 0) của dòng header cột.
 
-    The header row is identified as the first line whose first CSV field is
-    ``'Approve'`` — the standard lead column in QMe data_export.csv files.
-    Falls back to index 6 (the known default) if not found.
+    Dòng header là dòng đầu tiên có field CSV đầu tiên là ``'Approve'`` — cột mở đầu
+    chuẩn trong file data_export.csv của QMe. Không tìm thấy → log warning và fallback
+    về index 6 (giá trị mặc định đã biết).
+
+    Parameters
+    ----------
+    lines : list
+        Các dòng của file CSV (đã ``splitlines()``).
+
+    Returns
+    -------
+    int
     """
     for i, line in enumerate(lines):
         if not line.strip():
@@ -200,17 +294,31 @@ def _find_header_idx(lines: list) -> int:
 
 
 def _find_first_data_idx(lines: list, header: list, header_idx: int) -> int:
-    """Return the 0-indexed line number of the first actual data row.
+    """Trả về số dòng (đánh từ 0) của dòng data thật đầu tiên.
 
-    Uses the ``'ID'`` column (QMe task ID, e.g. ``'723380_2999352'``) as
-    the detection signal — it is always non-empty for data rows and always
-    empty for annotation / sub-header rows.
+    Dùng cột ``'ID'`` (task ID của QMe, VD ``'723380_2999352'``) làm tín hiệu nhận diện
+    — cột này luôn khác rỗng ở dòng data và luôn rỗng ở các dòng chú thích / sub-header.
+    Chỉ quét tối đa 30 dòng sau header.
 
-    This makes the parser robust to both export formats from ``FetchStep``:
-    * ``csv`` field  → full native CSV with blank lines between rows
-    * ``rows`` field → list of strings joined by ``\\n`` (no blank lines)
+    Nhờ vậy parser chịu được cả 2 định dạng export từ ``FetchStep``:
+    * field ``csv``  → CSV gốc đầy đủ, có dòng trống xen giữa các dòng
+    * field ``rows`` → list chuỗi nối bằng ``\\n`` (không có dòng trống)
 
-    Falls back to ``header_idx + 6`` if ``'ID'`` column is not found.
+    Fallback về ``header_idx + 6`` (kèm warning) nếu không có cột ``'ID'`` hoặc không
+    tìm thấy dòng data trong 30 dòng.
+
+    Parameters
+    ----------
+    lines : list
+        Các dòng của file CSV.
+    header : list
+        Dòng header (đã tách cột) — để tìm vị trí cột ``'ID'``.
+    header_idx : int
+        Số dòng của header (từ ``_find_header_idx``).
+
+    Returns
+    -------
+    int
     """
     try:
         id_col = next(i for i, h in enumerate(header) if h.strip() == "ID")
@@ -231,19 +339,37 @@ def _find_first_data_idx(lines: list, header: list, header_idx: int) -> int:
 
 
 def parse_export_csv(data_export: pathlib.Path) -> "pd.DataFrame":
-    """Parse *data_export.csv* (from ``prepare_survey_data_file``) into a clean DataFrame.
+    """Parse *data_export.csv* (từ ``prepare_survey_data_file``) thành DataFrame sạch.
 
-    Handles two response formats from ``FetchStep._read_all_chunks``:
+    Hàm công khai, được CLI (``surveyflow/cli.py``, dùng bởi ``run_pipeline.py`` /
+    ``surveyflow-run``) hoặc code inline (VD ``main.py``) gọi trước khi đưa
+    ``export_df`` vào ``PipelineConfig`` (IngestionStep yêu cầu DataFrame, không nhận
+    đường dẫn).
 
-    * **csv field** (local / full export): native QMe CSV with blank lines
-      between every row.  Header is at a fixed offset; annotations follow
-      with interleaved blanks.
+    Xử lý 2 định dạng response từ ``FetchStep._read_all_chunks``:
 
-    * **rows field** (production): list of strings joined by ``\\n`` — no
-      blank lines.  Same annotation rows exist but are consecutive.
+    * **field csv** (local / full export): CSV gốc của QMe, có dòng trống giữa mọi dòng.
+      Header ở offset cố định; các dòng chú thích theo sau xen kẽ dòng trống.
 
-    Both formats are handled by auto-detecting the header line
-    (``_find_header_idx``) and the first data line (``_find_first_data_idx``).
+    * **field rows** (production): list chuỗi nối bằng ``\\n`` — không có dòng trống.
+      Vẫn có các dòng chú thích nhưng nằm liền nhau.
+
+    Cả 2 đều được xử lý bằng cách tự dò dòng header (``_find_header_idx``) và dòng data
+    đầu tiên (``_find_first_data_idx``). Sau đó vá header multiplenumber
+    (``_patch_multiplenumber_headers``) và đặt tên cột FT reply / AI-probing
+    (``_name_reply_probing_columns``). Dòng data ngắn hơn header được pad ``""``, dài hơn
+    bị cắt. Lưu ý: dòng header được tách bằng ``split(",")`` thô (không qua csv reader),
+    còn dòng data đọc bằng csv reader. File đọc với encoding ``utf-8-sig``.
+
+    Parameters
+    ----------
+    data_export : pathlib.Path
+        Đường dẫn file data_export.csv (thường ở ``output/SURVEY_NAME/mcp/``).
+
+    Returns
+    -------
+    pd.DataFrame
+        Mọi giá trị dạng chuỗi, cột = header đã vá (có thể có cột tên rỗng).
     """
     import pandas as pd
 
@@ -301,21 +427,43 @@ def convert_export_to_rawdata(
     df: "pd.DataFrame",
     data_dir: pathlib.Path,
 ) -> "pd.DataFrame":
-    """Map data_export columns → table-compatible rawdata.csv.
+    """Map các cột data_export → rawdata.csv tương thích với table step.
 
-    Output column order::
+    Được ``IngestionStep._run_export`` gọi sau ``patch_metadata`` (đọc
+    ``data_dir/metadata.json`` đã ghi sẵn để lấy danh sách label; không có file → không
+    giữ cột câu hỏi nào).
 
-        task_id  profile_status  date_time  Task duration
-        <question columns — only those matching metadata.json labels>
+    Các bước: đổi tên cột hệ thống (``ID`` → ``task_id``, ``Date`` → ``date_time``,
+    ``"Login ID"`` → ``login_id``, ``"Task duration"`` → ``task_duration``); bỏ dòng có
+    ``Reject`` = ``x``; suy ra ``profile_status`` (``Approve`` = ``x`` → ``"approved"``,
+    còn lại → ``"pending"``); giữ cột hệ thống + cột câu hỏi khớp label metadata.
 
-    Personal-info columns (see ``PERSONAL_COLS``) are always excluded.
-    Uses *longest-label-wins* matching to prevent a parent label (e.g.
-    ``Usagerate_Catfoodtypes``) from claiming child-label columns
-    (``Usagerate_Catfoodtypes_Amount_*``).
+    Thứ tự cột đầu ra::
 
-    Binary-MA encoding is applied in-place before returning:
-    all-null rows stay NaN (skipped question); answered rows have
-    unselected choices filled to 0.
+        task_id  profile_status  login_id  date_time  task_duration
+        <các cột câu hỏi — chỉ những cột khớp label trong metadata.json>
+
+    Cột thông tin cá nhân (xem ``PERSONAL_COLS``) luôn bị loại. Dùng cơ chế khớp
+    *longest-label-wins* để label cha (VD ``Usagerate_Catfoodtypes``) không nhận nhầm
+    cột của label con (``Usagerate_Catfoodtypes_Amount_*``); cột hệ thống không bao giờ
+    được khớp làm cột câu hỏi.
+
+    Mã hoá trước khi trả về (in-place trên bản copy):
+    - MA / từng row của Matrix_MA: mã hoá nhị phân — dòng toàn null giữ NaN (câu bị
+      skip); dòng có trả lời thì lựa chọn không chọn được điền 0.
+    - multiplenumber: bỏ ``%`` và khoảng trắng rồi ép sang số.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Kết quả ``parse_export_csv`` (không bị sửa, hàm làm việc trên bản copy).
+    data_dir : pathlib.Path
+        Thư mục chứa ``metadata.json``.
+
+    Returns
+    -------
+    pd.DataFrame
+        DataFrame rawdata (chưa lọc profile_status, chưa recode area).
     """
     import pandas as pd
 
@@ -340,6 +488,7 @@ def convert_export_to_rawdata(
 
     # Derive profile_status: approved if Approve=x, else pending
     def _status(row) -> str:
+        """Trả ``"approved"`` nếu cột ``Approve`` của *row* là ``x``, ngược lại ``"pending"``."""
         if str(row.get("Approve", "")).strip().lower() == "x":
             return "approved"
         return "pending"
@@ -458,9 +607,26 @@ _SYSTEM_ENTRIES: dict[str, dict] = {
 
 
 def patch_metadata(meta_path: pathlib.Path, metadata: dict) -> dict:
-    """Inject system_columns, remove personal-info questions, reorder keys.
+    """Thêm ``system_columns``, bỏ câu thông tin cá nhân, sắp xếp lại thứ tự key.
 
-    Writes the updated metadata back to *meta_path* and returns the dict.
+    Được ``IngestionStep._run_export`` gọi ngay sau ``parse_metadata``. ``system_columns``
+    được bổ sung các entry ``profile_status``/``login_id``/``date_time``/``task_duration``
+    (giữ entry đã có). Câu có ``label`` thuộc ``PERSONAL_COLS`` bị xoá. Thứ tự key: các
+    field header → ``system_columns`` → ``questions``.
+
+    Ghi metadata đã cập nhật đè lên *meta_path* và trả về dict đó.
+
+    Parameters
+    ----------
+    meta_path : pathlib.Path
+        Đường dẫn metadata.json để ghi đè.
+    metadata : dict
+        Metadata từ ``parse_metadata`` (không bị sửa trực tiếp).
+
+    Returns
+    -------
+    dict
+        Metadata mới đã sắp xếp.
     """
     merged_sys = {**metadata.get("system_columns", {})}
     merged_sys.update({k: v for k, v in _SYSTEM_ENTRIES.items() if k not in merged_sys})
@@ -494,15 +660,34 @@ def recode_area_questions(
     meta: dict,
     meta_path: pathlib.Path,
 ) -> None:
-    """In-place recode ``synthetic_type='area'`` columns; update ``choices_i18n``.
+    """Recode in-place các cột ``synthetic_type='area'``; cập nhật ``choices_i18n``.
 
-    Rules:
-    - Text values are matched (case-insensitive) against _AREA_ALIASES (QMe 63-province list).
-    - Known provinces → their QMe code (10–71, 2109).
-    - Unknown text → auto-assigned code ≥ 9000.
-    - Values already numeric → kept as-is.
-    - All 63 base provinces are always included in choices_i18n (from AREA_BASE_CHOICES).
-    Writes updated metadata to *meta_path*.
+    Được ``IngestionStep._run_export`` gọi sau khi lọc profile_status, trước khi lưu
+    rawdata.csv.
+
+    Quy tắc:
+    - Giá trị text được so (không phân biệt hoa/thường) với _AREA_ALIASES (danh sách 63
+      tỉnh QMe).
+    - Tỉnh nhận dạng được → mã QMe tương ứng (10–71, 2109).
+    - Text không nhận dạng được → mô tả gốc ghi "tự gán code ≥ 9000", nhưng code hiện tại
+      chỉ log warning và bỏ qua; vì cột được map bằng ``Series.map(recode_map)`` nên giá
+      trị đó trở thành NaN trong rawdata.
+    - Giá trị đã là số → giữ nguyên (thêm vào choices nếu code chưa có).
+    - Toàn bộ 63 tỉnh gốc luôn có trong choices_i18n (từ AREA_BASE_CHOICES).
+    Chỉ ghi metadata đã cập nhật vào *meta_path* khi có ít nhất 1 cột được recode.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        DataFrame rawdata, bị sửa in-place (cột tên = ``label`` của câu area).
+    meta : dict
+        Metadata, ``choices_i18n`` của câu area bị sửa in-place.
+    meta_path : pathlib.Path
+        Đường dẫn metadata.json để ghi đè.
+
+    Returns
+    -------
+    None
     """
     # Lazy imports to avoid circular dependency
     from surveyflow.steps.ingestion.data_parser import _AREA_ALIASES
@@ -560,15 +745,31 @@ def annotate_rawdata_columns(
     meta_path: pathlib.Path,
     rawdata_csv: pathlib.Path,
 ) -> None:
-    """Add ``rawdata_columns`` / ``rawdata_other_columns`` per question in metadata.
+    """Thêm ``rawdata_columns`` / ``rawdata_other_columns`` cho từng câu trong metadata.
 
-    Also:
-    - Fixes ``children`` and ``sub_questions`` keys to use label-based format
-      (``Check_Br_r1``) with ``rawdata_columns`` per sub-question.
-    - Prunes ``other_choice_codes``: removes codes that have no matching
-      ``{label}_o{code}`` column in rawdata.csv.
+    Được ``IngestionStep._run_export`` gọi sau khi lưu rawdata.csv, trước
+    ``rename_matrix_columns``. Mỗi cột rawdata được gán cho label khớp dài nhất
+    (longest-label-wins); cột other xác định bằng ``is_other_col``.
 
-    Rewrites *meta_path* in-place.
+    Ngoài ra:
+    - Sửa key của ``children`` và ``sub_questions`` sang dạng theo label
+      (``Check_Br_r1``), kèm ``rawdata_columns`` (và ``rawdata_other_columns`` nếu có)
+      cho từng sub-question (gom theo ``row_index``).
+    - Tỉa ``other_choice_codes``: bỏ các code không có cột ``{label}..._o{code}`` tương
+      ứng trong rawdata.csv.
+
+    Ghi đè *meta_path* in-place.
+
+    Parameters
+    ----------
+    meta_path : pathlib.Path
+        Đường dẫn metadata.json (đọc rồi ghi đè).
+    rawdata_csv : pathlib.Path
+        Đường dẫn rawdata.csv (chỉ đọc dòng header, encoding ``utf-8-sig``).
+
+    Returns
+    -------
+    None
     """
     with open(rawdata_csv, encoding="utf-8-sig") as fh:
         rawdata_col_list: list[str] = next(_csv.reader(fh))
@@ -669,14 +870,28 @@ def rename_matrix_columns(
     meta_path: "str | Path",
     rawdata_path: "str | Path",
 ) -> int:
-    """Rename rawdata matrix columns from zero-padded to label format.
+    """Đổi tên cột matrix trong rawdata từ dạng zero-padded sang dạng theo label.
 
-    Example: ``A6_08`` → ``A6_r8``,  ``A6_08_o5`` → ``A6_r8_o5``
+    Ví dụ: ``A6_08`` → ``A6_r8``,  ``A6_08_o5`` → ``A6_r8_o5``,
+    Matrix MA ``B1_01_1`` → ``B1_r1_1``. Tên mới = ``label`` của sub-question + phần hậu
+    tố còn lại sau số row.
 
-    Must be called **after** ``annotate_rawdata_columns`` so that
-    ``rawdata_columns`` is already populated in metadata.
+    Phải gọi **sau** ``annotate_rawdata_columns`` để ``rawdata_columns`` đã có sẵn trong
+    metadata. Được ``IngestionStep._run_export`` gọi ở bước cuối. Ghi đè rawdata.csv
+    (``utf-8-sig``) và cập nhật ``rawdata_columns``/``rawdata_other_columns`` (cấp câu
+    cha lẫn sub-question) trong metadata.json. Không có gì để đổi → không ghi file nào.
 
-    Returns the number of columns renamed.
+    Parameters
+    ----------
+    meta_path : str | Path
+        Đường dẫn metadata.json.
+    rawdata_path : str | Path
+        Đường dẫn rawdata.csv (đọc toàn bộ dưới dạng ``dtype=str``).
+
+    Returns
+    -------
+    int
+        Số cột đã đổi tên.
     """
     import pandas as _pd
 

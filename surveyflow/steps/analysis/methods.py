@@ -1,8 +1,14 @@
-"""Advanced analysis methods — numpy/scipy only (no extra dependency).
+"""Các phương pháp phân tích nâng cao — chỉ dùng numpy/scipy (không thêm dependency).
 
-Every function takes already-prepared numeric data (pandas objects) plus an
-optional weight Series and returns plain DataFrames / dicts; reading the
-config, filtering and writing xlsx is done in analysis_step.py.
+Mọi hàm nhận data số đã chuẩn bị sẵn (đối tượng pandas) cùng 1 Series trọng số
+tuỳ chọn, và trả về DataFrame / dict thuần; việc đọc cấu hình analysis.json,
+lọc filter và ghi xlsx do ``analysis_step.py`` làm. ``kmeans`` /
+``prepare_cluster_matrix`` / ``knee`` còn được phép ``kmeans`` của
+derived.json (``derive.py``) dùng lại.
+
+Phương pháp: ``penalty`` (JAR), ``psm`` (Van Westendorp), ``correlation``,
+``regression`` (OLS/WLS), ``kda`` (key driver), ``correspondence`` (CA),
+``kmeans`` (k-means++).
 """
 from __future__ import annotations
 
@@ -14,11 +20,26 @@ from scipy import stats
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 def _w(w: "pd.Series | None", idx) -> np.ndarray:
+    """Mảng trọng số cho các dòng ``idx`` (index pandas); ``w`` = None → toàn 1."""
     return np.ones(len(idx)) if w is None else w.loc[idx].to_numpy(dtype=float)
 
 
 def wmean(x: pd.Series, w: "pd.Series | None" = None) -> float:
-    x = pd.to_numeric(x, errors="coerce").dropna()
+    """Trung bình có trọng số của ``x`` (bỏ giá trị trống / không phải số).
+
+    Parameters
+    ----------
+    x : pd.Series
+        Giá trị cần tính trung bình.
+    w : pd.Series | None, default None
+        Trọng số cùng index với ``x``; ``None`` = trung bình thường.
+
+    Returns
+    -------
+    float
+        Trung bình; NaN khi không có giá trị hoặc tổng trọng số ≤ 0.
+    """
+    x =pd.to_numeric(x, errors="coerce").dropna()
     if len(x) == 0:
         return float("nan")
     ww = _w(w, x.index)
@@ -26,7 +47,12 @@ def wmean(x: pd.Series, w: "pd.Series | None" = None) -> float:
 
 
 def _zscore(a: np.ndarray, w: np.ndarray) -> np.ndarray:
-    m = (w[:, None] * a).sum(0) / w.sum()
+    """Chuẩn hoá z-score từng cột của ma trận ``a`` với trọng số dòng ``w``.
+
+    Độ lệch chuẩn tính theo kiểu population (chia Σw); cột có độ lệch 0 thì
+    chia cho 1 (chỉ trừ trung bình).
+    """
+    m =(w[:, None] * a).sum(0) / w.sum()
     sd = np.sqrt((w[:, None] * (a - m) ** 2).sum(0) / w.sum())
     sd[sd == 0] = 1.0
     return (a - m) / sd
@@ -36,12 +62,34 @@ def _zscore(a: np.ndarray, w: np.ndarray) -> np.ndarray:
 
 def penalty(ol: pd.Series, jars: "list[dict]", w: "pd.Series | None" = None,
             min_pct: float = 0.2) -> pd.DataFrame:
-    """Penalty (mean-drop) analysis.
+    """Phân tích penalty (mean-drop) cho thang JAR.
 
     *jars*: [{"name", "label", "x": Series, "jar": codes, "groups": [{"label", "codes"}]}]
-    For each non-JAR group: % of the JAR base, mean overall liking in the group,
-    penalty = mean(OL | JAR) - mean(OL | group), weighted penalty = % × penalty.
-    ``flag`` marks groups with % ≥ min_pct and penalty > 0 (the usual action rule)."""
+    Với mỗi nhóm không phải JAR: % trên base của attribute đó, mean overall
+    liking (OL) trong nhóm, penalty = mean(OL | JAR) - mean(OL | nhóm),
+    weighted penalty = % × penalty. ``flag`` đánh dấu nhóm có % ≥ min_pct và
+    penalty > 0 (quy tắc hành động thường dùng). Mỗi attribute có thêm 1 dòng
+    "JAR" (penalty 0). Base = người có cả x lẫn OL.
+
+    Gọi bởi ``analysis_step._run_penalty``.
+
+    Parameters
+    ----------
+    ol : pd.Series
+        Overall liking của mỗi respondent.
+    jars : list[dict]
+        Danh sách attribute JAR theo cấu trúc trên.
+    w : pd.Series | None, default None
+        Trọng số; ``None`` = không weight.
+    min_pct : float, default 0.2
+        Ngưỡng tỷ lệ nhóm (0-1) để bật ``flag``.
+
+    Returns
+    -------
+    pd.DataFrame
+        Cột: attribute, label, group, base, n_group, pct_group, mean_ol_jar,
+        mean_ol_group, penalty, weighted_penalty, flag.
+    """
     rows = []
     for j in jars:
         x = pd.to_numeric(j["x"], errors="coerce")
@@ -77,15 +125,40 @@ PSM_KEYS = ("too_cheap", "cheap", "expensive", "too_expensive")
 
 def psm(prices: pd.DataFrame, w: "pd.Series | None" = None, remove_outlier: bool = True,
         outlier_k: float = 1.5, outlier_scale: str = "raw") -> dict:
-    """Van Westendorp PSM on a frame with columns PSM_KEYS (already validated:
+    """Van Westendorp PSM trên 1 frame có các cột PSM_KEYS (đã kiểm tra trước:
     too_cheap < cheap < expensive < too_expensive).
 
-    Curves at each observed price p (weighted shares):
+    Đường cong tại mỗi mức giá quan sát được p (tỷ lệ có trọng số):
     too_cheap(p) = share(too_cheap ≥ p), cheap(p) = share(cheap ≥ p),
     expensive(p) = share(expensive ≤ p), too_expensive(p) = share(too_expensive ≤ p).
-    Points (first crossing, linear interpolation):
+    Các điểm (giao cắt đầu tiên, nội suy tuyến tính):
     PMC = too_cheap × expensive, OPP = too_cheap × too_expensive,
-    IDP = cheap × expensive, PME = cheap × too_expensive."""
+    IDP = cheap × expensive, PME = cheap × too_expensive.
+
+    Outlier (khi bật): respondent có bất kỳ câu giá nào nằm ngoài
+    [Q1 - k·IQR, Q3 + k·IQR] (tính trên thang ``outlier_scale``) bị loại.
+    Gọi bởi ``analysis_step._run_psm``.
+
+    Parameters
+    ----------
+    prices : pd.DataFrame
+        Frame có 4 cột ``too_cheap``, ``cheap``, ``expensive``, ``too_expensive``.
+    w : pd.Series | None, default None
+        Trọng số; ``None`` = không weight.
+    remove_outlier : bool, default True
+        Có loại outlier theo IQR hay không.
+    outlier_k : float, default 1.5
+        Hệ số k của quy tắc IQR.
+    outlier_scale : str, default "raw"
+        ``"raw"`` (giá gốc) hoặc ``"log"`` (log giá, giá phải > 0).
+
+    Returns
+    -------
+    dict
+        ``curves`` (DataFrame price + 4 đường cong), ``n_input``, ``n_used``,
+        ``n_outliers``, và ``PMC``/``OPP``/``IDP``/``PME`` (float, hoặc
+        ``None`` nếu 2 đường không cắt nhau).
+    """
     df = prices[list(PSM_KEYS)].astype(float)
     n_in = len(df)
     removed = 0
@@ -108,7 +181,8 @@ def psm(prices: pd.DataFrame, w: "pd.Series | None" = None, remove_outlier: bool
             cur[k] = [(ww[v <= p]).sum() / tot for p in grid]
 
     def cross(a: str, b: str):
-        d = (cur[a] - cur[b]).to_numpy()
+        """Giá tại giao cắt đầu tiên của đường ``a`` và ``b`` (nội suy tuyến tính); không cắt → None."""
+        d =(cur[a] - cur[b]).to_numpy()
         x = cur["price"].to_numpy()
         for i in range(len(d)):
             if d[i] == 0:
@@ -128,6 +202,7 @@ CORR_METHODS = ("pearson", "spearman", "kendall")
 
 
 def _wpearson(a: np.ndarray, b: np.ndarray, w: np.ndarray) -> float:
+    """Hệ số Pearson có trọng số giữa ``a`` và ``b`` với trọng số ``w``; phương sai 0 → NaN."""
     ma, mb = np.average(a, weights=w), np.average(b, weights=w)
     cov = np.average((a - ma) * (b - mb), weights=w)
     va, vb = np.average((a - ma) ** 2, weights=w), np.average((b - mb) ** 2, weights=w)
@@ -136,8 +211,28 @@ def _wpearson(a: np.ndarray, b: np.ndarray, w: np.ndarray) -> float:
 
 def correlation(y: pd.Series, xs: "dict[str, pd.Series]", method: str = "pearson",
                 w: "pd.Series | None" = None) -> pd.DataFrame:
-    """Correlation of each x with y (pairwise deletion). Weighted only for
-    pearson; p-value from the unweighted n."""
+    """Tương quan của từng x với y (pairwise deletion — bỏ trống theo từng cặp).
+
+    Chỉ pearson có trọng số; p-value tính từ n không trọng số (t-test với
+    n - 2 bậc tự do). Cặp có n < 3 hoặc 1 biến không đổi → r, p = NaN.
+    Gọi bởi ``analysis_step._run_corr`` và ``kda`` (importance="correlation").
+
+    Parameters
+    ----------
+    y : pd.Series
+        Biến y.
+    xs : dict[str, pd.Series]
+        ``{tên biến: Series}`` các biến x.
+    method : str, default "pearson"
+        ``"pearson"``, ``"spearman"`` hoặc ``"kendall"``.
+    w : pd.Series | None, default None
+        Trọng số (chỉ dùng cho pearson).
+
+    Returns
+    -------
+    pd.DataFrame
+        Cột: variable, n, r, p_value.
+    """
     rows = []
     for name, x in xs.items():
         ok = y.notna() & x.notna()
@@ -160,8 +255,33 @@ def correlation(y: pd.Series, xs: "dict[str, pd.Series]", method: str = "pearson
 # ── linear regression (OLS / WLS) ─────────────────────────────────────────────
 
 def regression(y: pd.Series, X: pd.DataFrame, w: "pd.Series | None" = None) -> dict:
-    """OLS (WLS when weighted) with listwise deletion. Returns coefficients
-    (b, standardized beta, SE, t, p, VIF) and fit stats (n, R², adj R²)."""
+    """Hồi quy OLS (WLS khi có trọng số) với listwise deletion.
+
+    Trọng số được chuẩn hoá về tổng = n. beta chuẩn hoá = b · sd(x) / sd(y);
+    VIF_j = 1 / (1 - R²_j) với R²_j khi hồi quy x_j theo các x còn lại.
+    Adjusted R² = 1 - (1 - R²)(n - 1)/(n - k - 1). Gọi bởi
+    ``analysis_step._run_reg`` và ``kda`` (importance="beta").
+
+    Parameters
+    ----------
+    y : pd.Series
+        Biến phụ thuộc.
+    X : pd.DataFrame
+        Các biến độc lập (mỗi cột 1 biến).
+    w : pd.Series | None, default None
+        Trọng số; ``None`` = OLS.
+
+    Returns
+    -------
+    dict
+        ``coefficients`` (DataFrame: variable, b, beta, se, t, p_value, vif —
+        dòng đầu là "(Intercept)"), ``n``, ``r2``, ``adj_r2``.
+
+    Raises
+    ------
+    ValueError
+        Khi số trường hợp đầy đủ ≤ số biến + 1.
+    """
     data = pd.concat([y.rename("__y"), X], axis=1).dropna()
     n, k = len(data), X.shape[1]
     if n <= k + 1:
@@ -216,10 +336,40 @@ QUADRANTS = {(True, True): "Key strength", (True, False): "Priority improvement"
 
 def kda(y: pd.Series, X: pd.DataFrame, performance: "pd.Series | None" = None,
         importance: str = "beta", w: "pd.Series | None" = None) -> pd.DataFrame:
-    """Importance (y-axis: standardized beta or correlation with y) vs
-    performance (x-axis: given values, default = mean of each driver). Both
-    are z-scored across drivers; quadrant from the signs (importance high =
-    above average importance)."""
+    """Key driver analysis: importance (trục y) so với performance (trục x).
+
+    Importance = beta chuẩn hoá hoặc tương quan với y; performance = giá trị
+    truyền vào, mặc định = trung bình (có trọng số) của từng driver. Cả hai
+    được z-score trên tập driver; góc phần tư xác định theo dấu (importance
+    cao = trên mức importance trung bình): "Key strength" (cao/cao),
+    "Priority improvement" (importance cao, performance thấp), "Secondary
+    strength" (thấp/cao), "Low priority" (thấp/thấp).
+
+    Parameters
+    ----------
+    y : pd.Series
+        Biến kết quả (VD hài lòng tổng).
+    X : pd.DataFrame
+        Các driver (mỗi cột 1 driver).
+    performance : pd.Series | None, default None
+        Performance của từng driver (index = tên cột ``X``); ``None`` = mean.
+    importance : str, default "beta"
+        ``"beta"`` (beta chuẩn hoá từ ``regression``) hoặc ``"correlation"``
+        (Pearson với y).
+    w : pd.Series | None, default None
+        Trọng số.
+
+    Returns
+    -------
+    pd.DataFrame
+        Cột: variable, importance, performance, importance_z, performance_z,
+        quadrant.
+
+    Raises
+    ------
+    ValueError
+        Khi ``importance`` không hợp lệ, hoặc từ ``regression``.
+    """
     if importance == "beta":
         imp = regression(y, X, w)["coefficients"].set_index("variable")["beta"].drop("(Intercept)")
     elif importance == "correlation":
@@ -240,9 +390,34 @@ def kda(y: pd.Series, X: pd.DataFrame, performance: "pd.Series | None" = None,
 # ── correspondence analysis ───────────────────────────────────────────────────
 
 def correspondence(table: pd.DataFrame, n_dims: int = 2, n_nearest: int = 3) -> dict:
-    """Simple CA by SVD of standardized residuals. *table*: rows × columns of
-    counts (e.g. attributes × brands). Principal coordinates for both, inertia
-    per dimension, and for each column the nearest rows (Euclidean, map space)."""
+    """Correspondence analysis đơn giản bằng SVD của ma trận phần dư chuẩn hoá.
+
+    S = (P - r·cᵀ) / sqrt(r·cᵀ) với P = N / tổng. Tính toạ độ chính
+    (principal coordinates) cho cả hàng lẫn cột, inertia (= s²) mỗi chiều, và
+    với mỗi cột là các hàng gần nhất (khoảng cách Euclid trên bản đồ). Hàng/cột
+    toàn 0 bị bỏ trước khi tính.
+
+    Parameters
+    ----------
+    table : pd.DataFrame
+        Bảng đếm hàng × cột (VD attribute × brand).
+    n_dims : int, default 2
+        Số chiều giữ lại cho toạ độ.
+    n_nearest : int, default 3
+        Số hàng gần nhất liệt kê cho mỗi cột.
+
+    Returns
+    -------
+    dict
+        ``rows`` / ``cols`` (DataFrame toạ độ, cột "Dim 1".."Dim d"), ``table``
+        (bảng sau khi bỏ hàng/cột 0), ``inertia`` (DataFrame dimension,
+        inertia, pct — mọi chiều), ``nearest`` ({cột: [hàng gần nhất]}).
+
+    Raises
+    ------
+    ValueError
+        Khi còn < 2 hàng hoặc < 2 cột có số đếm.
+    """
     N = table.to_numpy(float)
     keep_r, keep_c = N.sum(1) > 0, N.sum(0) > 0
     table = table.loc[keep_r, keep_c]
@@ -274,6 +449,26 @@ def correspondence(table: pd.DataFrame, n_dims: int = 2, n_nearest: int = 3) -> 
 # ── k-means ───────────────────────────────────────────────────────────────────
 
 def _kmeans_once(X: np.ndarray, k: int, rng: np.random.Generator, max_iter: int = 300):
+    """Chạy k-means 1 lần với khởi tạo k-means++ (thuật toán Lloyd).
+
+    Dừng khi nhãn không đổi hoặc hết ``max_iter``; cluster rỗng giữ nguyên tâm.
+
+    Parameters
+    ----------
+    X : np.ndarray
+        Ma trận dữ liệu n × p.
+    k : int
+        Số cluster.
+    rng : np.random.Generator
+        Bộ sinh số ngẫu nhiên (để chọn tâm khởi tạo).
+    max_iter : int, default 300
+        Số vòng lặp tối đa.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, float]
+        (nhãn 0..k-1, ma trận tâm k × p, WCSS — tổng bình phương trong cluster).
+    """
     n = len(X)
     centers = [X[rng.integers(n)]]
     for _ in range(1, k):                                   # k-means++
@@ -296,8 +491,28 @@ def _kmeans_once(X: np.ndarray, k: int, rng: np.random.Generator, max_iter: int 
 
 
 def kmeans(X: np.ndarray, k: int, n_init: int = 10, seed: int = 42):
-    """Best of n_init k-means++ runs (lowest within-cluster sum of squares).
-    Labels are renumbered 0..k-1 by cluster size (largest first)."""
+    """K-means: lấy kết quả tốt nhất trong n_init lần chạy k-means++ (WCSS thấp nhất).
+
+    Nhãn được đánh số lại 0..k-1 theo kích thước cluster (lớn nhất trước).
+    Kết quả tái lập được với cùng ``seed``. Dùng bởi phân tích ``kmeans``
+    (analysis.json) và phép ``kmeans`` của derived.json.
+
+    Parameters
+    ----------
+    X : np.ndarray
+        Ma trận dữ liệu n × p (thường đã qua ``prepare_cluster_matrix``).
+    k : int
+        Số cluster.
+    n_init : int, default 10
+        Số lần chạy với khởi tạo khác nhau.
+    seed : int, default 42
+        Seed của bộ sinh số ngẫu nhiên.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, float]
+        (nhãn 0..k-1, tâm cluster theo thứ tự nhãn mới, WCSS).
+    """
     rng = np.random.default_rng(seed)
     best = None
     for _ in range(n_init):
@@ -312,7 +527,22 @@ def kmeans(X: np.ndarray, k: int, n_init: int = 10, seed: int = 42):
 
 
 def knee(ks: list, wcss: list) -> int:
-    """Elbow: point farthest from the line joining the first and last WCSS."""
+    """Chọn k theo elbow: điểm nằm xa nhất (phía dưới) đường nối WCSS đầu và cuối.
+
+    Cả k lẫn WCSS được chuẩn hoá về [0, 1] trước khi đo. Dùng khi ``k="auto"``.
+
+    Parameters
+    ----------
+    ks : list
+        Các giá trị k đã thử (tăng dần).
+    wcss : list
+        WCSS tương ứng với từng k.
+
+    Returns
+    -------
+    int
+        k được chọn; nếu thử < 3 giá trị thì trả k đầu tiên.
+    """
     x = np.asarray(ks, float)
     y = np.asarray(wcss, float)
     if len(x) < 3:
@@ -324,7 +554,26 @@ def knee(ks: list, wcss: list) -> int:
 
 
 def prepare_cluster_matrix(df: pd.DataFrame, scale: str = "zscore") -> np.ndarray:
-    a = df.to_numpy(float)
+    """Chuyển DataFrame số thành ma trận cho k-means, có chuẩn hoá tuỳ chọn.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Data đầy đủ (không có ô trống), mỗi cột 1 biến.
+    scale : str, default "zscore"
+        ``"zscore"`` (chuẩn hoá từng cột, không trọng số) hoặc ``"none"``.
+
+    Returns
+    -------
+    np.ndarray
+        Ma trận n × p dạng float.
+
+    Raises
+    ------
+    ValueError
+        Khi ``scale`` không phải ``"zscore"`` hoặc ``"none"``.
+    """
+    a =df.to_numpy(float)
     if scale == "zscore":
         return _zscore(a, np.ones(len(a)))
     if scale == "none":

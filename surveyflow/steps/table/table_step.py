@@ -1362,6 +1362,11 @@ class TableStep(Step):
                 "appendix_logo":   item["cfg"].get("appendix_logo", "acecook"),
                 "is_appendix": bool(item["cfg"].get("is_appendix")),
                 "stub":        item["cfg"].get("stub", []),
+                # needed again by render_xlsx when it runs from stored
+                # table_results (APDP export path) instead of in-process
+                "weight":        item["cfg"].get("weight"),
+                "content_sheet": item["cfg"].get("content_sheet", True),
+                "dataset":       item["cfg"].get("dataset"),
             }
             for item in computed
         ]
@@ -1545,6 +1550,11 @@ class TableStep(Step):
                 "sub_title": item.get("sub_title", ""),
                 "tables":    item.get("tables", []),
             }
+            # options render_xlsx reads (weight → "Weighted by" line + sig
+            # legend; content_sheet → Content sheet on/off)
+            for key in ("weight", "content_sheet"):
+                if key in item:
+                    cfg[key] = item[key]
             computed.append({
                 "orig_idx":    item.get("table_index", 0),
                 "cfg":         cfg,

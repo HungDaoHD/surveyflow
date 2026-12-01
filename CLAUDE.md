@@ -751,7 +751,9 @@ codelist → vẫn nhận, label "Code N", có cảnh báo — báo user. `RESPO
 
 Ingestion giữ các cột phụ của câu FT (trước đây bị bỏ): ô nhập "Reply n - …" → `{Q}_Reply_1`,
 `{Q}_Reply_2`… (theo thứ tự cột); FT có AI probing → câu trả lời cuối là `{Q}` (Content), câu trả lời
-đầu tiên là `{Q}_Initial_comment`; các cột probing khác (câu hỏi probe, summary) vẫn bỏ. Cột phụ của
+đầu tiên là `{Q}_Initial_comment`; các cột probing khác (câu hỏi probe, summary) vẫn bỏ.
+Câu khu vực (area) có tên tỉnh không nằm trong danh sách 63 tỉnh → tự gán code 9000+ (theo thứ tự chữ cái,
+nhãn = text gốc) kèm cảnh báo, không bị mất thành ô trống. Cột phụ của
 thông tin cá nhân (PERSONAL_COLS, câu user-name/user-phone) không giữ. Chỉ áp dụng khi ingest lại
 (`--force-ingestion`). ⚠️ Câu FT hỏi thông tin liên hệ/doanh nghiệp (tên, địa chỉ, MST...) giờ cũng giữ
 cột Reply — không đưa các cột đó vào output gửi khách.
@@ -1128,6 +1130,9 @@ Dùng trong table item có `matrix_orientation: "horizontal"`.
       entry có cả `"choices"` lẫn `num_quantile`, `"choices"` luôn thắng (override).
     - **Không group gì cả** (user yêu cầu giữ từng giá trị riêng lẻ): bỏ cả `"choices"` lẫn
       `num_quantile` — pipeline hiện đủ mỗi giá trị số 1 row (sort giảm dần).
+  - **`Matrix_NUM`** (mỗi dòng matrix là 1 số): `mean`/`std`/`median`... tính trực tiếp trên số, **không cần
+    `factor`**; `percent` không có `columns` choices → 1 row cho mỗi giá trị (lớn → nhỏ), hoặc chia nhóm
+    bằng `num_quantile` / group `"codes"` trong `choices` giống câu NUM.
   - **`multiplenumber`** (câu số theo nhiều category, VD phân bổ chi tiêu theo từng khoản mục): mỗi
     choice có 1 cột số riêng trong rawdata — `"percent"` = % respondents có nhập giá trị cho category đó;
     `"mean"/"std"/"se"/"min"/"max"` tính trên giá trị số của riêng category đó (không phải toàn câu).
@@ -1219,6 +1224,8 @@ Câu `answer_type: "ranking"` (PVV xếp hạng N items) **mặc định luôn t
 - **Top 3** (`ranking_mode: "rank_dist", ranking_top_n: 3`) → chỉ sinh block Rank 1/2/3 (bỏ Rank 4+ vì base thường quá nhỏ để báo cáo % đáng tin cậy) — mỗi rank vẫn là 1 câu SA-style donut+stack riêng (mutually exclusive: mỗi respondent có đúng 1 item ở mỗi rank).
 - **Overall** (`ranking_mode: "any_rank"`) → gộp tất cả vị trí thành 1 block duy nhất, mỗi item = % respondents từng xếp hạng item đó ở BẤT KỲ vị trí nào (không mutually exclusive, giống MA) — appendix tự động render block này như **câu MA / bar chart** (không phải donut), vì % các item không cộng lại 100%.
 - Muốn giữ nhiều hơn Top 3 (VD Top 5) → đổi `ranking_top_n: 5`.
+- Overall (`any_rank`) nhận `choices` như câu MA (group `"codes"` = % xếp hạng ít nhất 1 item trong nhóm,
+  `hidden`, `formula`); sig của Overall test đúng chỉ báo "xếp ở bất kỳ vị trí nào" (đang hiển thị).
 - Slide title/Q-label của appendix tự ghép mã + nội dung câu ranking gốc vào từng sub-block, VD `Q27_2-Rank 1`, `Q27_2-Overall` — không cần cấu hình thêm.
 
 ### Tables rules
@@ -1510,9 +1517,9 @@ chạy này, không lưu lại vào `datatable.json`), `--logo acecook|none|path
 lại vào `datatable.json`).
 
 **Chart type tự suy ra** từ `chart_data.json`:
-- `donut_stacked` (SA ≤5 / Likert) → donut Total + 100%-stacked breakdown bên phải
-- `bar_horizontal` (MA) → bar ngang Total + các cột breakdown bên phải
-- `bar_vertical` (SA >5) → cột dọc Total + các cột breakdown bên phải
+- `donut_stacked` (SA thang đo / Ordinal) → donut Total + 100%-stacked breakdown bên phải
+- `bar_horizontal` (MA, ranking Overall, SA Nominal kể cả nhiều lựa chọn) → bar ngang Total + các cột
+  breakdown bên phải (code hiện không còn sinh `bar_vertical`)
 - **`NUM`** → luôn `donut_stacked` như SA-Ordinal — mỗi bin `num_quantile`/range group là 1 slice,
   giữ nguyên thứ tự bin (không sort theo %), donut hole vẫn hiện "Mean: X" (mean thật của cả câu).
 - **`multiplenumber`** → luôn `donut_stacked` như SA-Ordinal, nhưng % mỗi slice tính từ **mean per
@@ -1578,7 +1585,7 @@ multiplenumber → các cột category. Nhiều biến trong `y` → lấy trung
 | `regression` | n, R², adj R²; b, beta chuẩn hoá, SE, t, p, VIF | OLS (WLS nếu có weight), bỏ dòng thiếu. VIF > 5–10 → đa cộng tuyến, beta không ổn định — báo user |
 | `kda` | importance (beta hoặc `"importance": "correlation"`) × performance (mặc định mean của từng driver, hoặc `performance` = 1 cột/driver), z-score, góc phần tư (Key strength / Priority improvement / Secondary strength / Low priority) + scatter | Nhiều driver tương quan cao → dùng `"correlation"` |
 | `ca` | Inertia từng chiều, toạ độ brand + attribute, 3 attribute gần mỗi brand, bảng chéo + map | `"matrix"`: câu Matrix_MA brand × attribute; hoặc `"brand"` (SA) + `"attributes"` (MA, hoặc list cột 0/1) — VD trên dataset stack. Count có weight nếu có `weight` |
-| `kmeans` | Size, profile (mean từng biến theo cluster), WCSS theo k + elbow | `k` số hoặc `"auto"` (elbow trên 2..`max_k`), `scale` `"zscore"` (mặc định)/`"none"`, `seed` 42, `fillna`. Muốn dùng phân khúc trong bảng → thêm op `kmeans` cùng `x`/`k`/`seed` vào derived.json (ra đúng các nhóm như sheet) |
+| `kmeans` | Size, profile (mean từng biến theo cluster), WCSS theo k + elbow | `k` số hoặc `"auto"` (elbow trên 2..`max_k`), `scale` `"zscore"` (mặc định)/`"none"`, `seed` 42, `fillna`. Có `weight` → tâm cluster, WCSS, profile và % size tính có trọng số (op `kmeans` của derived.json không có weight). Muốn dùng phân khúc trong bảng → thêm op `kmeans` cùng `x`/`k`/`seed` vào derived.json (ra đúng các nhóm như sheet) |
 
 Kết quả là số liệu thô để DP/CS đọc — khi tóm tắt cho user, nêu rõ n, filter, weight và hạn chế
 (VD n nhỏ, VIF cao, PSM bỏ bao nhiêu người, CA chỉ giải thích x% inertia ở 2 chiều đầu).
@@ -1682,7 +1689,8 @@ output/SURVEY_NAME/
 ---
 
 ## Profile status
-Default: `approved` only.
+Default: `approved` only (CLI `run_pipeline.py` / `surveyflow-run`). Gọi từ Python
+(`PipelineConfig.profile_status`) mặc định là `["approved", "pending"]`.
 - Pipeline CLI: `--profile-status approved,pending`
 - MCP tool call: `profile_status=["approved"]` (array, not string)
 

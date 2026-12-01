@@ -407,7 +407,7 @@ def parse_rows(
         ``question_id → position``.
     profile_status : list[str] | None, default None
         Whitelist các trạng thái được giữ. ``None`` → mặc định
-        ``["approved", "pending"]`` (theo code). Truyền list rỗng ``[]`` để giữ tất cả
+        ``["approved", "pending"]``. Truyền list rỗng ``[]`` để giữ tất cả
         trạng thái.
     other_codes_map : dict[int, list[str]] | None, default None
         Map ``{question_id: [other_choice_code, ...]}``, dùng để đặt tên cột other_text
@@ -741,8 +741,9 @@ def encode_records(
     SA  (singlechoice)      → int            (API đã trả sẵn code số nguyên)
     SA  gender              → int  1/2       (text → code qua _GENDER_RECODE)
     SA  area                → int  10-71/2109  (text → mã tỉnh QMe qua _AREA_ALIASES;
-                                               tỉnh không nhận dạng được bị log warning
-                                               và giữ nguyên text)
+                                               tỉnh không nhận dạng được → code 9000+
+                                               theo thứ tự chữ cái, nhãn = text gốc,
+                                               kèm warning)
     SA  personal-income     → int  1-12/99   (các khoảng text gặp trong data được sort
                                                theo cận dưới, đánh code 1..N; biến thể
                                                "không biết" → 99)
@@ -789,9 +790,11 @@ def encode_records(
                 seen.add(val)
 
         # Build code map from QMe 63-province alias table.
-        # Unknown province names are logged and skipped (63 provinces cover all cases).
+        # Unknown province names get codes 9000+ (sorted → stable), with the
+        # original text as label, so they are never left uncoded.
         code_map: dict[str, int] = {}   # text_lower → int code
         choices: dict[str, dict] = _copy.deepcopy(AREA_BASE_CHOICES)
+        next_code = 9000
 
         for text in sorted(seen):
             tl = text.lower()
@@ -800,10 +803,15 @@ def encode_records(
             if tl in _AREA_ALIASES:
                 code_map[tl] = _AREA_ALIASES[tl]
             else:
+                while str(next_code) in choices:
+                    next_code += 1
+                code_map[tl] = next_code
+                choices[str(next_code)] = {"vi": text, "en": text}
                 import logging as _log
                 _log.getLogger(__name__).warning(
-                    "[area recode] unknown province '%s' — skipped", text
+                    "[area recode] unknown province '%s' → code %d", text, next_code
                 )
+                next_code += 1
 
         # Persist discovered choices back into metadata (for metadata.json output)
         q["choices_i18n"] = choices

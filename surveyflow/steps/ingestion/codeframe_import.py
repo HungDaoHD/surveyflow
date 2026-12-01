@@ -247,6 +247,10 @@ def import_codeframe(xlsx_path: "str | Path", data_dir: "str | Path") -> dict:
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         summary[q] = {"respondents": len(rows), "codes": len(order), "unknown_codes": unknown}
 
+    if not frames:
+        raise ValueError(
+            f"{xlsx_path}: no coded respondent found — every codelist sheet needs a "
+            f"'<Q>-CODE' sheet with RESPONDENTID/CODING rows (found codelists: {list(cf)})")
     new = pd.concat(frames, axis=1)
     new.index.name = "resp_id"
     path = data_dir / "ft_coded.csv"

@@ -669,9 +669,9 @@ def recode_area_questions(
     - Giá trị text được so (không phân biệt hoa/thường) với _AREA_ALIASES (danh sách 63
       tỉnh QMe).
     - Tỉnh nhận dạng được → mã QMe tương ứng (10–71, 2109).
-    - Text không nhận dạng được → mô tả gốc ghi "tự gán code ≥ 9000", nhưng code hiện tại
-      chỉ log warning và bỏ qua; vì cột được map bằng ``Series.map(recode_map)`` nên giá
-      trị đó trở thành NaN trong rawdata.
+    - Text không nhận dạng được → tự gán code từ 9000 trở lên (theo thứ tự chữ cái, để
+      ổn định giữa các lần ingest), thêm vào ``choices_i18n`` với nhãn là text gốc, kèm
+      warning — không bao giờ để mất câu trả lời thành ô trống.
     - Giá trị đã là số → giữ nguyên (thêm vào choices nếu code chưa có).
     - Toàn bộ 63 tỉnh gốc luôn có trong choices_i18n (từ AREA_BASE_CHOICES).
     Chỉ ghi metadata đã cập nhật vào *meta_path* khi có ít nhất 1 cột được recode.
@@ -705,6 +705,7 @@ def recode_area_questions(
 
         new_choices: dict = _copy.deepcopy(AREA_BASE_CHOICES)
         recode_map:  dict = {}
+        unknown:     dict = {}            # lower-case text → original text
 
         for val in df[lbl].dropna().unique():
             val_str = str(val).strip()
@@ -724,8 +725,23 @@ def recode_area_questions(
             if tl in _AREA_ALIASES:
                 code = _AREA_ALIASES[tl]
                 recode_map[val] = code
-            else:
-                logger.warning("  [area recode] %s: unknown province '%s' — skipped", lbl, val_str)
+            elif val_str:
+                unknown.setdefault(tl, []).append(val)
+
+        # Unknown province text → codes 9000+ (sorted, so re-ingesting the same
+        # data gives the same codes); never mapped to NaN.
+        next_code = 9000
+        for tl in sorted(unknown):
+            while str(next_code) in new_choices:
+                next_code += 1
+            originals = unknown[tl]
+            text = str(originals[0]).strip()
+            new_choices[str(next_code)] = {"vi": text, "en": text}
+            for v in originals:
+                recode_map[v] = next_code
+            logger.warning("  [area recode] %s: unknown province '%s' → code %d",
+                           lbl, text, next_code)
+            next_code += 1
 
         if recode_map:
             df[lbl] = df[lbl].map(recode_map)

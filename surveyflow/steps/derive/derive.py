@@ -759,6 +759,8 @@ def _op_rim_weight(d: dict, ctx: _Ctx, where: str):
     if not base.any():
         raise DerivedConfigError(f"{where}: base is empty")
     max_iter = int(d.get("max_iter", 100))
+    if max_iter < 1:
+        raise DerivedConfigError(f"{where}: max_iter must be ≥ 1")
     tol = float(d.get("tolerance", 1e-4))
     cap = d.get("cap")
     lo_cap, hi_cap = (float(cap[0]), float(cap[1])) if cap else (None, None)

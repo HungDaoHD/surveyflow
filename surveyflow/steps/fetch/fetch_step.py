@@ -329,7 +329,7 @@ class FetchStep(Step):
 
         Được ``_fetch_export`` gọi ở đường legacy (client không có ``export_csv``).
         Lặp tối đa 2000 chunk; dừng khi ``pagination.has_more`` false hoặc
-        ``rows_remaining`` == 0 (thiếu key ``rows_remaining`` cũng tính là 0), offset
+        ``rows_remaining`` == 0 (chỉ khi response có key ``rows_remaining``), offset
         kế tiếp lấy từ ``pagination.next_offset`` (mặc định ``offset + limit``).
 
         Xử lý các dạng dữ liệu MCP tool có thể trả về:
@@ -405,7 +405,7 @@ class FetchStep(Step):
                     file_type, chunk_num, offset, rows_remaining,
                 )
 
-                if not has_more or rows_remaining == 0:
+                if not has_more or ("rows_remaining" in pagination and rows_remaining == 0):
                     break
                 offset = next_offset
 

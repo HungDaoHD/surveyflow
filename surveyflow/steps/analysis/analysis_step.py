@@ -342,6 +342,9 @@ def _run_penalty(a: dict, d: _Data, w, where):
         if not groups:
             codes = sorted(float(c) for c in ((d.q_meta.get(q) or {}).get("choices_i18n") or {})
                            if float(c) not in (98, 99))
+            if not codes:            # raw column without metadata → codes seen in the data
+                codes = sorted(float(c) for c in d.num(col).dropna().unique()
+                               if float(c) not in (98, 99))
             lo = [c for c in codes if c < min(jar)]
             hi = [c for c in codes if c > max(jar)]
             groups = [g for g in ({"label": "Too little", "codes": lo},
@@ -644,7 +647,8 @@ def _run_kmeans(a: dict, d: _Data, w, where):
     d : _Data
         Data của phân tích.
     w : pd.Series | None
-        Trọng số — không dùng.
+        Trọng số (``"weight"`` của phân tích): tâm cluster, WCSS, profile và %
+        kích thước nhóm đều tính có trọng số; cột ``n`` vẫn là số người thật.
     where : str
         Nhãn vị trí dùng trong thông báo lỗi.
 
@@ -668,19 +672,27 @@ def _run_kmeans(a: dict, d: _Data, w, where):
     Z = M.prepare_cluster_matrix(X, a.get("scale", "zscore"))
     seed = int(a.get("seed", 42))
     max_k = int(a.get("max_k", 8))
+    ww = None if w is None else w.loc[X.index].to_numpy(dtype=float)
     ks = list(range(2, max(3, max_k) + 1))
-    wcss = [M.kmeans(Z, k, seed=seed)[2] for k in ks]
+    wcss = [M.kmeans(Z, k, seed=seed, w=ww)[2] for k in ks]
     k = a.get("k", "auto")
     k = M.knee(ks, wcss) if k == "auto" else int(k)
-    lab, _, _ = M.kmeans(Z, k, seed=seed)
+    lab, _, _ = M.kmeans(Z, k, seed=seed, w=ww)
     seg = pd.Series(lab + 1, index=X.index)
-    prof = X.groupby(seg).mean().T
-    prof.columns = [f"Cluster {c}" for c in prof.columns]
-    prof.insert(0, "Total", X.mean())
+    wt = pd.Series(1.0 if ww is None else ww, index=X.index)
+
+    def _wm(frame: pd.DataFrame) -> pd.Series:
+        """Mean có trọng số của từng cột trong *frame* (trọng số = 1 khi không weight)."""
+        ws = wt.loc[frame.index]
+        return frame.mul(ws, axis=0).sum() / ws.sum()
+
+    prof = pd.DataFrame({f"Cluster {c}": _wm(X[seg == c]) for c in sorted(seg.unique())})
+    prof.insert(0, "Total", _wm(X))
     prof.insert(0, "label", [d.label(c) for c in prof.index])
     size = seg.value_counts().sort_index()
+    wsize = wt.groupby(seg).sum().reindex(size.index)
     sizes = pd.DataFrame({"cluster": [f"Cluster {c}" for c in size.index], "n": size.values,
-                          "pct": size.values / size.sum()})
+                          "pct": (wsize / wsize.sum()).values})
     elbow = pd.DataFrame({"k": ks, "wcss": wcss})
     return ([("table", "Cluster sizes", sizes), ("table", "Profile (mean of each variable)",
                                                   prof.reset_index().rename(columns={"index": "variable"})),

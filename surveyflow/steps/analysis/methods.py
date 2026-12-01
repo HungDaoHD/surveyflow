@@ -448,7 +448,8 @@ def correspondence(table: pd.DataFrame, n_dims: int = 2, n_nearest: int = 3) -> 
 
 # ── k-means ───────────────────────────────────────────────────────────────────
 
-def _kmeans_once(X: np.ndarray, k: int, rng: np.random.Generator, max_iter: int = 300):
+def _kmeans_once(X: np.ndarray, k: int, rng: np.random.Generator, max_iter: int = 300,
+                 w: "np.ndarray | None" = None):
     """Chạy k-means 1 lần với khởi tạo k-means++ (thuật toán Lloyd).
 
     Dừng khi nhãn không đổi hoặc hết ``max_iter``; cluster rỗng giữ nguyên tâm.
@@ -463,6 +464,9 @@ def _kmeans_once(X: np.ndarray, k: int, rng: np.random.Generator, max_iter: int 
         Bộ sinh số ngẫu nhiên (để chọn tâm khởi tạo).
     max_iter : int, default 300
         Số vòng lặp tối đa.
+    w : np.ndarray | None, default None
+        Trọng số respondent (độ dài n): tâm cluster = mean có trọng số, khởi tạo
+        k-means++ và WCSS cũng nhân trọng số. None = mọi trọng số bằng 1.
 
     Returns
     -------
@@ -470,9 +474,10 @@ def _kmeans_once(X: np.ndarray, k: int, rng: np.random.Generator, max_iter: int 
         (nhãn 0..k-1, ma trận tâm k × p, WCSS — tổng bình phương trong cluster).
     """
     n = len(X)
+    w = np.ones(n) if w is None else np.asarray(w, dtype=float)
     centers = [X[rng.integers(n)]]
-    for _ in range(1, k):                                   # k-means++
-        d2 = np.min(((X[:, None, :] - np.array(centers)[None]) ** 2).sum(2), axis=1)
+    for _ in range(1, k):                                   # k-means++ (weighted)
+        d2 = np.min(((X[:, None, :] - np.array(centers)[None]) ** 2).sum(2), axis=1) * w
         prob = d2 / d2.sum() if d2.sum() > 0 else np.full(n, 1 / n)
         centers.append(X[rng.choice(n, p=prob)])
     C = np.array(centers)
@@ -484,13 +489,15 @@ def _kmeans_once(X: np.ndarray, k: int, rng: np.random.Generator, max_iter: int 
             break
         lab = new
         for j in range(k):
-            if (lab == j).any():
-                C[j] = X[lab == j].mean(0)
-    inertia = float(((X - C[lab]) ** 2).sum())
+            mj = lab == j
+            if mj.any() and w[mj].sum() > 0:
+                C[j] = np.average(X[mj], axis=0, weights=w[mj])
+    inertia = float((w * ((X - C[lab]) ** 2).sum(1)).sum())
     return lab, C, inertia
 
 
-def kmeans(X: np.ndarray, k: int, n_init: int = 10, seed: int = 42):
+def kmeans(X: np.ndarray, k: int, n_init: int = 10, seed: int = 42,
+           w: "np.ndarray | None" = None):
     """K-means: lấy kết quả tốt nhất trong n_init lần chạy k-means++ (WCSS thấp nhất).
 
     Nhãn được đánh số lại 0..k-1 theo kích thước cluster (lớn nhất trước).
@@ -507,6 +514,8 @@ def kmeans(X: np.ndarray, k: int, n_init: int = 10, seed: int = 42):
         Số lần chạy với khởi tạo khác nhau.
     seed : int, default 42
         Seed của bộ sinh số ngẫu nhiên.
+    w : np.ndarray | None, default None
+        Trọng số respondent (xem ``_kmeans_once``); None = không weight.
 
     Returns
     -------
@@ -516,7 +525,7 @@ def kmeans(X: np.ndarray, k: int, n_init: int = 10, seed: int = 42):
     rng = np.random.default_rng(seed)
     best = None
     for _ in range(n_init):
-        res = _kmeans_once(X, k, rng)
+        res = _kmeans_once(X, k, rng, w=w)
         if best is None or res[2] < best[2]:
             best = res
     lab, C, inertia = best

@@ -51,7 +51,7 @@ def build_label_to_q(questions: dict[str, dict]) -> dict[str, dict]:
 
 
 def eval_condition_vec(
-    node: dict,
+    node: "dict | list",
     df: pd.DataFrame,
     label_to_q: dict[str, dict],
 ) -> pd.Series:
@@ -74,8 +74,9 @@ def eval_condition_vec(
 
     Parameters
     ----------
-    node : dict
-        Condition node (gộp hoặc lá), xem module docstring.
+    node : dict | list
+        Condition node (gộp hoặc lá), xem module docstring; list các rule ở cấp
+        ngoài cùng (VD ``contradiction_settings.rules``) = AND ngầm định.
     df : pandas.DataFrame
         Rawdata của toàn bộ respondent.
     label_to_q : dict[str, dict]
@@ -88,6 +89,15 @@ def eval_condition_vec(
     """
     if not node:
         return pd.Series(True, index=df.index)
+
+    if isinstance(node, list):
+        # A top-level list of rules (contradiction_settings.rules can be one)
+        # is an implicit AND — previously this raised AttributeError and the
+        # contradiction check was silently skipped.
+        result = pd.Series(True, index=df.index)
+        for r in node:
+            result = result & eval_condition_vec(r, df, label_to_q)
+        return result
 
     if "condition" in node:
         logic = node["condition"].upper()
@@ -273,6 +283,8 @@ def _eval_select(
     if col not in df.columns:
         return pd.Series(False, index=df.index)
     col_num = pd.to_numeric(df[col], errors="coerce")
+    if not codes:
+        return pd.Series(False, index=df.index)
     if operator == "equal":
         return col_num == codes[0]
     if operator == "not_equal":
@@ -449,7 +461,7 @@ def _eval_count(
     return mapping.get(op, pd.Series(False, index=df.index))
 
 
-def describe_condition(node: dict) -> str:
+def describe_condition(node: "dict | list") -> str:
     """Trả về chuỗi ngắn gọn, dễ đọc mô tả 1 condition node (dùng cho báo cáo quality).
 
     VD ``"S1 in [1, 2] AND (Q3 greater 5)"``. Node gộp nối các nhánh con bằng
@@ -458,8 +470,8 @@ def describe_condition(node: dict) -> str:
 
     Parameters
     ----------
-    node : dict
-        Condition node (gộp hoặc lá); rỗng → trả ``""``.
+    node : dict | list
+        Condition node (gộp hoặc lá), hoặc list rule = AND ngầm định; rỗng → trả ``""``.
 
     Returns
     -------
@@ -468,6 +480,10 @@ def describe_condition(node: dict) -> str:
     """
     if not node:
         return ""
+    if isinstance(node, list):
+        # top-level list of rules = implicit AND (same as eval_condition_vec)
+        parts = [describe_condition(r) for r in node]
+        return " AND ".join(f"({p})" if " " in p else p for p in parts if p)
     if "condition" in node:
         op    = node["condition"]
         parts = [describe_condition(r) for r in (node.get("rules") or [])]

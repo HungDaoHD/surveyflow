@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 from surveyflow.steps.table.banner_builder import BannerColumn, _ma_col_map
 from surveyflow.steps.table.sig_test import (
-    SigOptions, indicator_sampler, ma_union_sampler, run_sig, value_sampler,
+    SigOptions, frame_sampler, indicator_sampler, ma_union_sampler, run_sig, value_sampler,
 )
 
 CODEABLE_TYPES  = {"SA", "MA", "ranking"}
@@ -1215,8 +1215,10 @@ def _compute_sig_paired_mode(
         Các cột banner (mang ``matrix_row_code`` / ``matrix_row_codes``).
     df : pd.DataFrame
         Data respondent của table.
-    col_fn : Callable[[BannerColumn], str | None]
-        Trả về cột data cho 1 cột banner (None → bỏ qua cột đó).
+    col_fn : Callable[[BannerColumn], str | pd.DataFrame | None]
+        Trả về nguồn data cho 1 cột banner: tên cột (SA — so với từng code),
+        hoặc DataFrame 0/1 có 1 cột cho mỗi code trong *codes* (Matrix_MA — NaN
+        = không trả lời row đó); None → bỏ qua cột banner đó.
     sig_config : dict
         Cấu hình sig của table (``method``, ``levels``...).
 
@@ -1235,10 +1237,13 @@ def _compute_sig_paired_mode(
     for i, bc in enumerate(banner_cols):
         if bc.is_total or bc.matrix_row_codes is not None:
             continue
-        col = col_fn(bc)
-        if col is None or col not in df.columns:
+        src = col_fn(bc)
+        if isinstance(src, pd.DataFrame):          # Matrix_MA: 0/1 frame, 1 column / code
+            samplers[i] = frame_sampler(src[list(codes)], _weights(df))
             continue
-        samplers[i] = indicator_sampler(df[col], targets, _weights(df))
+        if src is None or src not in df.columns:
+            continue
+        samplers[i] = indicator_sampler(df[src], targets, _weights(df))
 
     marks = run_sig(
         banner_cols, opts,
@@ -2051,48 +2056,29 @@ def compute_table(
         return _i18n(qi, lang) or q_meta.get("label", fallback) or fallback
 
     def _eval_filter_stub(flt: dict) -> pd.Series:
-        """Đệ quy tính 1 filter ``_custom_defs`` (``and``/``or``/leaf, hỗ trợ ``negate``
-        và ``op`` cho MA) trên toàn bộ df; trả về mask boolean."""
-        if not flt:
-            return pd.Series(True, index=df.index)
-        if "and" in flt:
-            mask = pd.Series(True, index=df.index)
-            for sub in flt["and"]:
-                mask = mask & _eval_filter_stub(sub)
-            return mask
-        if "or" in flt:
-            mask = pd.Series(False, index=df.index)
-            for sub in flt["or"]:
-                mask = mask | _eval_filter_stub(sub)
-            return mask
-        # Leaf
-        q_ref  = flt.get("question", "")
-        codes  = [int(c) for c in flt.get("codes", [])]
-        negate = flt.get("negate", False)
-        op     = flt.get("op", "any")
-        col    = _resolve(q_ref)
-        q_meta_f = _get_meta(q_ref)
-        atype_f  = q_meta_f.get("answer_type", "") if q_meta_f else ""
+        """Đánh giá filter của 1 choice ``_custom_defs`` trên toàn bộ ``df``.
 
-        if col in df.columns:
-            mask = pd.to_numeric(df[col], errors="coerce").isin(codes)
-        elif atype_f == "MA":
-            raw_cols_f = q_meta_f.get("rawdata_columns", []) if q_meta_f else []
-            cm_f = _ma_col_map(raw_cols_f)
-            sub_masks = [
-                pd.to_numeric(df[cm_f[str(c)]], errors="coerce") == 1
-                for c in codes if str(c) in cm_f and cm_f[str(c)] in df.columns
-            ]
-            if sub_masks:
-                mask = sub_masks[0]
-                for m in sub_masks[1:]:
-                    mask = (mask & m) if op == "all" else (mask | m)
-            else:
-                mask = pd.Series(False, index=df.index)
-        else:
-            mask = pd.Series(False, index=df.index)
+        Dùng chung ``banner_builder.eval_filter`` (cùng cú pháp với filter cấp
+        table: ``question``/``codes``/``op``/``range``, lồng ``and``/``or``/``not``);
+        leaf kiểu cũ có ``"negate": true`` được đổi thành ``{"not": leaf}``.
+        """
+        from surveyflow.steps.table.banner_builder import eval_filter
 
-        return ~mask if negate else mask
+        def _conv(f):
+            """Đổi leaf ``negate`` (cú pháp cũ) sang ``not``, đệ quy qua and/or/not."""
+            if not isinstance(f, dict) or not f:
+                return f
+            if "and" in f:
+                return {"and": [_conv(x) for x in f["and"]]}
+            if "or" in f:
+                return {"or": [_conv(x) for x in f["or"]]}
+            if "not" in f:
+                return {"not": _conv(f["not"])}
+            if f.get("negate"):
+                return {"not": {k: v for k, v in f.items() if k != "negate"}}
+            return f
+
+        return eval_filter(df, _conv(flt), q_pos_to_meta, col_map).fillna(False).astype(bool)
 
     blocks: list[StubBlock | RowGroupBlock | RankingBlock] = []
     n = len(banner_cols)
@@ -2382,10 +2368,26 @@ def compute_table(
                     _choices_cfg_p = sc.get("choices", [])
 
                     # Sig test for paired mode: each bc reads a different column.
-                    def _p_col_fn(bc) -> str | None:
-                        """Cột data cho cột banner *bc* khi test sig (None nếu không phải 1 row đơn)."""
+                    def _p_col_fn(bc):
+                        """Nguồn data cho cột banner *bc* khi test sig: SA → tên cột của row;
+                        MA → bảng 0/1 (1 cột / code) của row đó; None nếu không phải 1 row đơn."""
                         if bc.matrix_row_code is None:
                             return None
+                        if sub_atype == "MA":
+                            sm = next((s for s in q_meta.get("sub_questions", {}).values()
+                                       if str(s.get("row_index", "")) == bc.matrix_row_code), None)
+                            if not sm:
+                                return None
+                            cm = {c: col for c, col in _ma_col_map(sm.get("rawdata_columns", [])).items()
+                                  if col in df.columns}
+                            if not cm:
+                                return None
+                            num = df[list(cm.values())].apply(pd.to_numeric, errors="coerce")
+                            ans = num.notna().any(axis=1)
+                            return pd.DataFrame({
+                                c: ((pd.to_numeric(df[cm[c]], errors="coerce") == 1) if c in cm
+                                    else pd.Series(False, index=df.index)).astype(float).where(ans)
+                                for c in _p_scodes})
                         return row_col_map.get(bc.matrix_row_code) or f"{q_col}_r{bc.matrix_row_code}"
                     _p_sigs = _compute_sig_paired_mode(_p_scodes, banner_cols, df, _p_col_fn, sig_config)
 
@@ -2470,6 +2472,36 @@ def compute_table(
                         continue
                     if stat == "base":
                         sub_rows.extend(_base_rows(sub_bases, df))
+                    elif stat == "percent" and atype == "Matrix_NUM" and not col_choices:
+                        # Matrix_NUM row = a number per respondent: like NUM,
+                        # one row per distinct value (largest first), or bins
+                        # via "num_quantile" / range groups in "choices".
+                        _mn_all = pd.to_numeric(df[sub_col], errors="coerce").dropna()
+                        _mn_codes = [str(int(v)) if float(v).is_integer() else str(v)
+                                     for v in sorted(_mn_all.unique(), reverse=True)]
+
+                        def _mn_row(vals: list[str], label: str, rtype: str, code=None) -> StubRow:
+                            """Dòng % respondent có giá trị thuộc *vals* ở row matrix này."""
+                            tg = [float(v) for v in vals]
+                            cnts = {i: _wsum(sub_dfs[i], pd.to_numeric(sub_dfs[i][sub_col],
+                                                                       errors="coerce").isin(tg))
+                                    for i in range(n)}
+                            pcts = {i: cnts[i] / sub_bases[i] if sub_bases[i] else 0.0 for i in range(n)}
+                            return StubRow(label=label, row_type=rtype, counts=cnts, values=pcts, code=code)
+
+                        _cfg_mn = sc.get("choices", [])
+                        if _is_unified_choices(_cfg_mn):
+                            sub_rows.extend(_render_unified_choices_rows(
+                                _cfg_mn, _mn_codes, set(_mn_codes),
+                                lambda v: _mn_row([v], v, "percent", v),
+                                lambda vs, lb: _mn_row(vs, lb, "group"),
+                            ))
+                        elif sc.get("num_quantile"):
+                            for vs, lb in _quantile_num_groups(_mn_all, int(sc["num_quantile"])):
+                                sub_rows.append(_mn_row(vs, lb, "group"))
+                        else:
+                            for v in _mn_codes:
+                                sub_rows.append(_mn_row([v], v, "percent", v))
                     elif stat == "percent" and col_choices:
                         _choices_cfg_mx = sc.get("choices", [])
                         _scodes = sorted(col_choices.keys(), key=lambda x: int(x))
@@ -2589,7 +2621,9 @@ def compute_table(
                             if not sub_col or sub_col not in df.columns:
                                 continue
                             _mf = _extract_factors_from_choices(sc.get("choices", []))
-                            if not _mf:
+                            # Matrix_NUM holds real numbers: stats use the raw
+                            # values, no factor needed (factor is for SA scales).
+                            if not _mf and atype != "Matrix_NUM":
                                 logger.warning(
                                     "%s%s_r%s: stat 'mean' requested but no factor could be "
                                     "resolved -- expected per-choice {\"code\":.., \"factor\":..} "
@@ -2657,22 +2691,54 @@ def compute_table(
                     if stat == "base":
                         any_rows.extend(_base_rows(any_bases, df))
                     elif stat == "percent":
-                        for code in sorted_codes:
-                            cnts: dict[int, int]   = {}
-                            pcts: dict[int, float] = {}
-                            for i in range(n):
-                                base = any_bases[i]
-                                cnt  = _code_count_rank_any(sub_dfs[i], rank_cols, code)
-                                cnts[i] = cnt
-                                pcts[i] = cnt / base if base else 0.0
-                            # sig: treat Rank_1 col as representative for the test
-                            sig = _compute_sig_marks(
-                                rank_cols[0], code, "SA", df, banner_cols, sig_config
-                            )
-                            any_rows.append(StubRow(
-                                label=_clabel(choices_i18n, code), row_type="percent",
-                                counts=cnts, values=pcts, sig_marks=sig, code=code,
+                        # 0/1 "ranked at any position" per respondent (NaN =
+                        # ranked nothing) — the same indicator the % shows, so
+                        # sig tests exactly these percentages.
+                        _rk = pd.concat([pd.to_numeric(df[c], errors="coerce")
+                                         for c in rank_cols if c in df.columns], axis=1)
+                        _rk_ok = _rk.notna().any(axis=1)
+
+                        def _any_hit(codes_: list[str]) -> pd.Series:
+                            """1 khi respondent xếp hạng ít nhất 1 code trong *codes_* (NaN nếu không xếp gì)."""
+                            return _rk.isin([float(c) for c in codes_]).any(axis=1) \
+                                .astype(float).where(_rk_ok)
+
+                        def _any_sig(codes_list: list[list[str]]) -> list[dict]:
+                            """Sig cho từng nhóm code (mỗi phần tử 1 dòng) trên chỉ báo "xếp ở bất kỳ vị trí nào"."""
+                            opts_ = SigOptions.from_config(sig_config)
+                            if not opts_.enabled or not codes_list:
+                                return [{} for _ in codes_list]
+                            fr = pd.concat([_any_hit(cs) for cs in codes_list], axis=1)
+                            return run_sig(banner_cols, opts_, frame_sampler(fr, _weights(df)),
+                                           len(codes_list))
+
+                        _any_code_sig = dict(zip(sorted_codes, _any_sig([[c] for c in sorted_codes])))
+
+                        def _any_pct_row(code: str) -> StubRow:
+                            """Dòng % xếp hạng *code* ở bất kỳ vị trí nào."""
+                            cnts = {i: _code_count_rank_any(sub_dfs[i], rank_cols, code) for i in range(n)}
+                            pcts = {i: cnts[i] / any_bases[i] if any_bases[i] else 0.0 for i in range(n)}
+                            return StubRow(label=_clabel(choices_i18n, code), row_type="percent",
+                                           counts=cnts, values=pcts,
+                                           sig_marks=_any_code_sig.get(code, {}), code=code)
+
+                        def _any_grp_row(grp_codes: list[str], label: str) -> StubRow:
+                            """Dòng group: % xếp hạng ít nhất 1 code của nhóm (đếm mỗi người 1 lần)."""
+                            hit = _any_hit(grp_codes) == 1
+                            cnts = {i: _wsum(sub_dfs[i], hit.loc[sub_dfs[i].index]) for i in range(n)}
+                            pcts = {i: cnts[i] / any_bases[i] if any_bases[i] else 0.0 for i in range(n)}
+                            return StubRow(label=label, row_type="group", counts=cnts, values=pcts,
+                                           sig_marks=_any_sig([grp_codes])[0])
+
+                        _choices_cfg_any = sc.get("choices", [])
+                        if _is_unified_choices(_choices_cfg_any):
+                            any_rows.extend(_render_unified_choices_rows(
+                                _choices_cfg_any, sorted_codes, set(choices_i18n),
+                                _any_pct_row, _any_grp_row,
                             ))
+                        else:
+                            for code in _resolve_display_codes(sorted_codes, _choices_cfg_any):
+                                any_rows.append(_any_pct_row(code))
                 flat_block = StubBlock(
                     question_code=q.upper(), question_label=q_label,
                     answer_type="ranking", rows=any_rows,

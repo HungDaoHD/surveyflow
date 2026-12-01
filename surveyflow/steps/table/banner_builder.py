@@ -191,11 +191,16 @@ def make_mask(df: pd.DataFrame, q_ref: str, value: int | None, values: list | No
         col = rawdata_cols[0] if rawdata_cols else resolved
         if not col or col not in df.columns:
             return pd.Series(False, index=df.index)
-        if value is not None:
-            return df[col] == value
-        elif values:
-            return df[col].isin(values)
-        return pd.Series(False, index=df.index)
+        wanted = [value] if value is not None else list(values or [])
+        if not wanted:
+            return pd.Series(False, index=df.index)
+        # Compare numerically when every wanted value is a number, so codes
+        # stored as text ("1", "1.0") in rawdata still match 1.
+        try:
+            nums = [float(v) for v in wanted]
+        except (TypeError, ValueError):
+            return df[col].isin(wanted)
+        return pd.to_numeric(df[col], errors="coerce").isin(nums)
 
 
 def eval_filter(df: pd.DataFrame, flt: dict | None,
@@ -609,10 +614,12 @@ def build_banner(
                 parent_mask: pd.Series,
                 remaining:   list,
                 path:        list[str],
+                leaf_total:  bool = False,
             ) -> None:
                 """Như _recurse nhưng cho entry custom_ref: duyệt các cấp remaining, thêm cột ở lá.
 
-                Lưu ý: cột "Total" của show_total ở đây KHÔNG được đánh dấu is_group_total.
+                leaf_total=True đánh dấu cột lá là Total của show_total (is_group_total,
+                dùng cho tuỳ chọn sig_total), giống _recurse.
                 """
                 if not remaining:
                     result_ref.append(BannerColumn(
@@ -622,6 +629,7 @@ def build_banner(
                         mask           = parent_mask,
                         is_total       = False,
                         level_labels   = path[:-1],
+                        is_group_total = leaf_total,
                     ))
                     counter_ref[0] += 1
                     return
@@ -637,7 +645,7 @@ def build_banner(
                 lgrps  = lv.get("groups", [])
                 show_t = lv.get("show_total", False)
                 if show_t and lgrps:
-                    _recurse_ref(parent_mask, rest, path + ["Total"])
+                    _recurse_ref(parent_mask, rest, path + ["Total"], leaf_total=True)
                 if not lgrps:
                     _recurse_ref(parent_mask, rest, path + [lv.get("label") or lq])
                 else:

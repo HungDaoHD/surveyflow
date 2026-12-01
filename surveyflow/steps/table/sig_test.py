@@ -650,6 +650,37 @@ def answered(series: pd.Series) -> pd.Series:
     return series.notna() & (series.astype(str).str.strip() != "")
 
 
+def frame_sampler(frame: pd.DataFrame, weights: Optional[pd.Series] = None) -> SampleFn:
+    """Tạo SampleFn từ 1 bảng giá trị đã tính sẵn (mỗi cột = 1 dòng cần test).
+
+    Dùng khi giá trị 0/1 của từng dòng không đọc thẳng được từ 1 cột rawdata —
+    VD câu ranking "Overall" (code xuất hiện ở bất kỳ vị trí nào) hay câu
+    Matrix_MA ở paired mode (mỗi code là 1 cột nhị phân riêng của từng brand).
+    Respondent có NaN ở dòng của *frame* = không trả lời câu → không vào base.
+
+    Parameters
+    ----------
+    frame : pd.DataFrame
+        Index trùng index data của table; K cột số (thường 0/1), NaN cho người
+        không trả lời câu.
+    weights : pd.Series | None, mặc định None
+        Trọng số respondent; None = không trọng số.
+
+    Returns
+    -------
+    SampleFn
+        Hàm ``fn(i, mask) -> (index, values[n, K], weights | None)``.
+    """
+    vals = frame.apply(pd.to_numeric, errors="coerce")
+    ok = vals.notna().all(axis=1)
+
+    def fn(_i: int, mask: pd.Series):
+        """Mẫu của các respondent trong *mask* có trả lời câu."""
+        sel = mask & ok
+        return sel[sel].index.to_numpy(), vals[sel].to_numpy(dtype=float), _w_of(weights, sel)
+    return fn
+
+
 def _w_of(weights: Optional[pd.Series], sel: pd.Series) -> Optional[np.ndarray]:
     """Lấy mảng trọng số float của các respondent được chọn.
 

@@ -1,0 +1,25 @@
+[
+  { "type": "penalty", "name": "Penalty", "title": "Penalty theo từng mẫu (dataset stack)",
+    "dataset": "PT", "overall": "LIK", "by": "PRODUCT", "min_pct": 0.2,
+    "attributes": [ { "question": "JAR", "jar": [3] } ] },
+
+  { "type": "psm", "name": "PSM", "title": "Van Westendorp",
+    "too_cheap": "P1", "cheap": "P2", "expensive": "P3", "too_expensive": "P4",
+    "invalid": "drop", "remove_outlier": true },
+
+  { "type": "correlation", "name": "Correlation", "y": "OL", "x": ["A1", "A2", "A3", "A4"],
+    "method": "spearman" },
+
+  { "type": "regression", "name": "Regression", "title": "Hồi quy có trọng số rim",
+    "y": "OL", "x": ["A1", "A2", "A3", "A4"], "weight": "w_rim" },
+
+  { "type": "kda", "name": "KDA", "y": "OL", "x": ["A1", "A2", "A3", "A4"], "importance": "beta" },
+
+  { "type": "ca", "name": "CA brand image", "matrix": "Q6" },
+
+  { "type": "kmeans", "name": "Segments", "title": "Cùng x/k/seed với biến SEG trong derived.json",
+    "x": ["A1", "A2", "A3", "A4"], "k": 3, "seed": 42 },
+
+  { "type": "kmeans", "name": "Segments weighted", "x": ["A1", "A2", "A3", "A4"], "k": "auto",
+    "max_k": 6, "weight": "w_rim" }
+]

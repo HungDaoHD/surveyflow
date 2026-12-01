@@ -204,20 +204,22 @@ def _patch_multiplenumber_headers(header: list, sub_labels: list) -> list:
 _REPLY_RE = re.compile(r"^\s*Reply\s*\d+", re.IGNORECASE)
 
 
-def _name_reply_probing_columns(raw_header: list, header: list,
-                                sub_row: list, kind_row: list) -> list:
+def _name_reply_probing_columns(raw_header: list, header: list, annot_rows: list) -> list:
     """Đặt tên cho các cột phụ không có header của câu FT (nếu không sẽ bị bỏ).
 
     * Cột "Reply n - …" (FT có nhiều ô trả lời) → ``<Q>_Reply_1``, ``<Q>_Reply_2``…
-      theo thứ tự cột;
+      theo thứ tự cột. Nếu chính cột ``<Q>`` đã là ô trả lời thứ nhất (có nhãn
+      "Reply …" bên dưới) thì cột phụ được đánh số từ ``_Reply_2``;
     * FT có AI-probing: cột "Initial comment" → ``<Q>_Initial_comment`` (cột của chính
       câu hỏi là cột "Content" cuối cùng); các cột probing khác (questionnaire, các lượt
       probing, summary) vẫn không tên / bị bỏ.
 
     ``<Q>`` là header khác rỗng gần nhất bên trái. Cột thuộc header thông tin cá nhân
     (PERSONAL_COLS) không bao giờ được đặt tên, nên vẫn nằm ngoài rawdata như trước.
-    Tên đã tồn tại thì không gán lại. Được ``parse_export_csv`` gọi khi có ≥2 dòng chú
-    thích giữa header và data.
+    Tên đã tồn tại thì không gán lại. Được ``parse_export_csv`` gọi khi có ít nhất 1 dòng
+    chú thích giữa header và data. Loại cột được nhận theo NỘI DUNG ô ở bất kỳ dòng chú
+    thích nào (export QMe có khi 1 dòng "Content/Initial comment…", có khi thêm 1 dòng
+    "Reply n - …" phía trên), không theo vị trí dòng.
 
     Parameters
     ----------
@@ -225,10 +227,9 @@ def _name_reply_probing_columns(raw_header: list, header: list,
         Dòng header thô (chưa vá multiplenumber) — dùng để xác định ``<Q>``.
     header : list
         Header đã vá multiplenumber; chỉ các ô còn rỗng mới được đặt tên.
-    sub_row : list
-        Dòng chú thích thứ 1 (sub-label, VD ``"Reply 1 - …"``).
-    kind_row : list
-        Dòng chú thích thứ 2 (loại cột, VD ``"Content"``, ``"Images"``,
+    annot_rows : list[list]
+        Các dòng chú thích giữa header và dòng data đầu tiên (VD dòng sub-label
+        ``"Reply 1 - …"`` và/hoặc dòng loại cột ``"Content"``, ``"Images"``,
         ``"Initial comment"``).
 
     Returns
@@ -245,16 +246,20 @@ def _name_reply_probing_columns(raw_header: list, header: list,
         h = h.strip()
         if h:
             owner = h
+            # the question's own column can already be reply box #1
+            # ("Reply 1 - …" under it) → extra boxes are numbered from 2
+            own_cells = [r[j].strip() for r in annot_rows if j < len(r)]
+            if any(_REPLY_RE.match(c) for c in own_cells):
+                counters[owner] = 1
             continue
         if not owner or out[j] or owner in PERSONAL_COLS:
             continue
-        sub = sub_row[j].strip() if j < len(sub_row) else ""
-        kind = kind_row[j].strip() if j < len(kind_row) else ""
+        cells = [r[j].strip() for r in annot_rows if j < len(r)]
         name = ""
-        if _REPLY_RE.match(sub):
+        if any(_REPLY_RE.match(c) for c in cells):
             counters[owner] = counters.get(owner, 0) + 1
             name = f"{owner}_Reply_{counters[owner]}"
-        elif kind.lower() == "initial comment":
+        elif any(c.lower() == "initial comment" for c in cells):
             name = f"{owner}_Initial_comment"
         if name and name not in used:
             out[j] = name
@@ -397,12 +402,12 @@ def parse_export_csv(data_export: pathlib.Path) -> "pd.DataFrame":
     header         = _patch_multiplenumber_headers(raw_header, sub_labels)
     FIRST_DATA_IDX = _find_first_data_idx(lines, raw_header, HEADER_IDX)
 
-    # Annotation rows between header and data: [sub-label row, kind row]
-    # (e.g. "Reply 1 - …" / "Content", "Images", "Initial comment").
+    # Annotation rows between header and data (1 or 2 rows depending on the
+    # export: "Reply 1 - …" sub-labels and/or "Content"/"Initial comment" kinds).
     annot = [next(_csv.reader(_io.StringIO(l)), []) for l in lines[HEADER_IDX + 1:FIRST_DATA_IDX]
              if l.strip()]
-    if len(annot) >= 2:
-        header = _name_reply_probing_columns(raw_header, header, annot[0], annot[1])
+    if annot:
+        header = _name_reply_probing_columns(raw_header, header, annot)
 
     logger.debug(
         "parse_export_csv: header=%d  first_data=%d  cols=%d",

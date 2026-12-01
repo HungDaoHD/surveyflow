@@ -572,6 +572,14 @@ def export_chart_data(
                 bc_entry = {**bc, "_idx": i}
                 breakdown_groups.setdefault(g, []).append(bc_entry)
 
+        if total_idx is None and tr.get("is_appendix"):
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "chart_data: table '%s' has no global Total column (any banner entry with "
+                "\"show_total\" hides it) — the appendix needs Total, so this table will "
+                "produce no slides. Remove show_total or add a plain {\"label\": \"Total\"} "
+                "table for the appendix.", tr.get("sub_title") or tr.get("title", ""))
+
         title_by_qcode = _flatten_stub_titles(tr.get("stub", []))
 
         questions_out: list[dict] = []

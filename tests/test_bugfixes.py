@@ -211,3 +211,39 @@ def test_penalty_raw_column_gets_default_groups(tmp_path):
 def test_profile_status_default_python_api():
     from surveyflow import PipelineConfig
     assert PipelineConfig().profile_status == ["approved", "pending"]
+
+
+# ── ingestion: reply / probing columns ────────────────────────────────────────
+
+def _export(tmp_path, rows):
+    import csv
+    p = tmp_path / "data_export.csv"
+    with open(p, "w", encoding="utf-8-sig", newline="") as f:
+        csv.writer(f).writerows(rows)
+    return p
+
+
+def test_probing_with_single_annotation_row(tmp_path):
+    """Real QMe exports can have only the "Content / Initial comment" row."""
+    from surveyflow.steps.ingestion.export_parser import parse_export_csv
+    p = _export(tmp_path, [
+        ["Approve", "ID", "Q13", "", "", "", ""],
+        ["", "", "Content", "Initial questionnaire", "Initial comment",
+         "Probing questionnaire - 1", "Comment from respondent - 1"],
+        ["x", "1_1", "final", "q?", "first", "why?", "because"],
+    ])
+    df = parse_export_csv(p)
+    assert "Q13_Initial_comment" in df.columns and df.loc[0, "Q13_Initial_comment"] == "first"
+    assert df.loc[0, "Q13"] == "final"
+
+
+def test_reply_numbering_when_question_column_is_reply_1(tmp_path):
+    from surveyflow.steps.ingestion.export_parser import parse_export_csv
+    p = _export(tmp_path, [
+        ["Approve", "ID", "CO", "", ""],
+        ["", "", "Reply 1 - Tên", "Reply 1 - MST", "Reply 2 - Địa chỉ"],
+        ["", "", "Content", "", ""],
+        ["x", "1_1", "a", "b", "c"],
+    ])
+    df = parse_export_csv(p)
+    assert [c for c in df.columns if c.startswith("CO")] == ["CO", "CO_Reply_2", "CO_Reply_3"]

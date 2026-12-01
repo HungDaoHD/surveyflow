@@ -1,0 +1,44 @@
+[
+  { "name": "AGE_GRP", "op": "recode", "title": { "vi": "Nhóm tuổi", "en": "Age group" },
+    "scale_class": "Ordinal",
+    "choices": [
+      { "code": 1, "label": "18-29", "filter": { "question": "S2_AGE", "range": [18, 29] } },
+      { "code": 2, "label": "30-39", "filter": { "question": "S2_AGE", "range": [30, 39] } },
+      { "code": 3, "label": "40+",   "filter": { "question": "S2_AGE", "range": [40, null] } }
+    ],
+    "else": { "code": 99, "label": "Dưới 18" } },
+
+  { "name": "USER_SEG", "op": "recode", "answer_type": "MA", "title": "Nhóm user",
+    "choices": [
+      { "code": 1, "label": "User Alpha", "filter": { "question": "Q1", "codes": [1] } },
+      { "code": 2, "label": "Không dùng Alpha", "filter": { "not": { "question": "Q1", "codes": [1] } } },
+      { "code": 3, "label": "User Alpha + Beta", "filter": { "question": "Q1", "codes": [1, 2], "op": "all" } }
+    ] },
+
+  { "name": "SPEND_TOTAL", "op": "compute", "title": "Tổng chi tiêu 3 thương hiệu",
+    "expr": "sum([Q7_r1], [Q7_r2], [Q7_r3])", "round": 0 },
+
+  { "name": "N_BRANDS", "op": "count_ma", "question": "Q1", "title": "Số thương hiệu đã dùng" },
+
+  { "name": "AWARE_ANY", "op": "combine", "sources": ["Q1", "Q2"], "title": "Đã dùng hoặc dùng nhiều nhất" },
+
+  { "name": "RANK_SCORE", "op": "ranking_score", "question": "Q8", "title": "Điểm xếp hạng" },
+
+  { "name": "w_rim", "op": "rim_weight", "cap": [0.3, 3],
+    "targets": [
+      { "question": "S1", "targets": { "1": 50, "2": 50 } },
+      { "question": "S3", "targets": { "1": 40, "2": 40, "3": 20 } }
+    ] },
+
+  { "name": "SEG", "op": "kmeans", "x": ["A1", "A2", "A3", "A4"], "k": 3, "seed": 42,
+    "title": "Phân khúc (k-means)" },
+
+  { "name": "PT", "op": "stack",
+    "id": { "name": "PRODUCT", "title": "Mẫu thử" },
+    "items": [ { "code": 1, "label": "Mẫu A" }, { "code": 2, "label": "Mẫu B" } ],
+    "variables": [
+      { "name": "LIK", "sources": ["LIK_A", "LIK_B"], "title": "Mức độ thích" },
+      { "name": "JAR", "sources": ["JAR_A", "JAR_B"], "title": "Độ ngọt" }
+    ],
+    "keep": ["S1", "AGE_GRP"] }
+]

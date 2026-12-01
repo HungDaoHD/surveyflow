@@ -2458,7 +2458,7 @@ def compute_table(
                 sub_col      = _sub_q_col(sub_meta, sub_key)
                 sub_raw_cols = sub_meta.get("rawdata_columns", [])
                 is_sub_ma    = sub_atype == "MA"
-                row_label    = sub_meta.get("row_label", sub_col)
+                row_label    = _rlabel(sub_meta.get("row_label", sub_col))
                 if not is_sub_ma and sub_col not in df.columns:
                     continue
                 sub_bases = _bases(

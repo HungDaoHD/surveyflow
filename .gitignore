@@ -73,3 +73,7 @@ documents
 !surveyflow/steps/appendix/appendix_templates/*.pptx
 # Archived files (not part of the package)
 old/
+
+# Demo project (generated data and outputs)
+examples/full_demo/input/
+examples/full_demo/output/

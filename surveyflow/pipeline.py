@@ -141,8 +141,25 @@ class Pipeline:
             context = QualityStep().run(context)
 
         # ── Derived variables / coded FT (in memory, before table & export) ──
-        if cfg.datatable_config is not None or cfg.export_data:
+        if cfg.datatable_config is not None or cfg.export_data or cfg.analysis_config:
             self._apply_derived(context, data_dir)
+
+        # ── Advanced analysis (analysis/analysis.json → vX/analysis.xlsx) ──
+        if cfg.analysis_config:
+            from surveyflow.steps.analysis import ANALYSIS_FILE, load_analysis_config, run_analyses
+            src = cfg.analysis_config
+            if src is True:
+                src = base_dir / "analysis" / ANALYSIS_FILE
+                if not Path(src).exists():
+                    raise FileNotFoundError(f"analysis config not found: {src}")
+            analyses = load_analysis_config(src if isinstance(src, list) else str(src))
+            if analyses:
+                logger.info("── Analysis: %d analysis(es)", len(analyses))
+                out = versioned_dir / "analysis.xlsx"
+                context["analysis_results"] = run_analyses(
+                    context["rawdata"], context["metadata"], analyses, out,
+                    data_dir=data_dir, datasets=context.get("datasets"), lang=cfg.lang)
+                context["analysis_path"] = str(out)
 
         # ── Data export (.sav + xlsx by code / by label) ──────────────────
         if cfg.export_data:

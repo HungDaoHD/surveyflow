@@ -36,7 +36,8 @@ from surveyflow.steps.table.banner_builder import _ma_col_map, eval_filter
 logger = logging.getLogger(__name__)
 
 DERIVED_FILE = "derived.json"
-OPS = ("recode", "compute", "count_ma", "combine", "ranking_score", "rim_weight", "stack")
+OPS = ("recode", "compute", "count_ma", "combine", "ranking_score", "rim_weight", "stack",
+       "kmeans")
 _NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _REF_RE = re.compile(r"\[([^\[\]]+)\]")
 
@@ -411,9 +412,52 @@ def _op_rim_weight(d: dict, ctx: _Ctx, where: str):
                                               "max": round(float(w.max()), 4)}}
 
 
+def _op_kmeans(d: dict, ctx: _Ctx, where: str):
+    """Segmentation variable (SA "Cluster 1..k") from k-means on numeric
+    columns/questions — same algorithm as the "kmeans" analysis, so the
+    analysis sheet profiles exactly these segments when given the same x/k/seed."""
+    from surveyflow.steps.analysis import methods as M
+    refs = d.get("x") or []
+    if not refs:
+        raise DerivedConfigError(f"{where}: kmeans needs 'x'")
+    cols: dict = {}
+    for r in refs:
+        if r in ctx.df.columns:
+            cols[r] = pd.to_numeric(ctx.df[r], errors="coerce")
+            continue
+        m = ctx.meta(r, where)
+        rc = m.get("rawdata_columns") or []
+        if m.get("answer_type") in ("MA", "multiplenumber"):
+            rc = list(_ma_col_map(rc).values())
+        for c in rc:
+            if c in ctx.df.columns:
+                cols[c] = pd.to_numeric(ctx.df[c], errors="coerce")
+    X = pd.DataFrame(cols)
+    if d.get("fillna") is not None:
+        X = X.fillna(float(d["fillna"]))
+    X = X[ctx.mask(d.get("base"))].dropna()
+    if len(X) < 10:
+        raise DerivedConfigError(f"{where}: kmeans needs at least 10 complete cases, got {len(X)}")
+    Z = M.prepare_cluster_matrix(X, d.get("scale", "zscore"))
+    seed = int(d.get("seed", 42))
+    k = d.get("k", "auto")
+    if k == "auto":
+        ks = list(range(2, max(3, int(d.get("max_k", 8))) + 1))
+        k = M.knee(ks, [M.kmeans(Z, kk, seed=seed)[2] for kk in ks])
+    k = int(k)
+    lab, _, _ = M.kmeans(Z, k, seed=seed)
+    out = pd.Series(np.nan, index=ctx.df.index)
+    out[X.index] = lab + 1
+    logger.info("%s: k-means k=%d on %d respondent(s)", where, k, len(X))
+    return {d["name"]: out}, {"answer_type": "SA",
+                              "choices_i18n": {str(i): {"vi": f"Nhóm {i}", "en": f"Cluster {i}"}
+                                               for i in range(1, k + 1)},
+                              "rawdata_columns": [d["name"]]}
+
+
 _OP_FN = {"recode": _op_recode, "compute": _op_compute, "count_ma": _op_count_ma,
           "combine": _op_combine, "ranking_score": _op_ranking_score,
-          "rim_weight": _op_rim_weight}
+          "rim_weight": _op_rim_weight, "kmeans": _op_kmeans}
 
 
 # ── stack: one row per respondent × item (product test, multi-brand) ──────────

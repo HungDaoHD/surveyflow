@@ -23,6 +23,7 @@ Before executing **any** of the following actions, summarize what Claude is abou
 | Run pipeline | "Tôi sẽ chạy pipeline vX với config hiện tại. Bạn xác nhận chạy không?" |
 | Modify `datatable.json` | "Tôi sẽ sửa datatable.json: [mô tả thay đổi]. Bạn xác nhận không?" |
 | Modify `derived.json` | "Tôi sẽ thêm biến [tên] ([op]) vào derived.json: [mô tả]. Bạn xác nhận không?" |
+| Modify `analysis.json` / chạy phân tích | "Tôi sẽ thêm phân tích [type] [name] ([biến]) và chạy `--analysis` vX. Bạn xác nhận không?" |
 | Fetch data from QMe | "Tôi sẽ fetch lại data từ QMe và ghi đè input files. Bạn xác nhận không?" |
 | Code FT questions | "Tôi sẽ classify [N] responses cho câu [Q_label] theo codelist [X codes]. Bạn xác nhận không?" |
 
@@ -468,6 +469,7 @@ label/tiêu đề), `base` (filter tuỳ chọn — ngoài base = trống), `sca
 | `ranking_score` | multiplenumber | Điểm từng item theo vị trí xếp hạng; mặc định rank1 = N, …, rankN = 1. Trong bảng: `percent` = % xếp hạng item, `mean` = điểm trung bình trên người có xếp hạng |
 | `rim_weight` | NUM (trọng số) | Raking theo target, xem bên dưới |
 | `stack` | dataset riêng | 1 dòng / respondent × item, dùng bằng `"dataset"` trên table item, xem bên dưới |
+| `kmeans` | SA "Nhóm 1..k" | Phân khúc k-means trên `x` (cột/câu số, MA → các cột 0/1), `k` số hoặc `"auto"` (elbow, `max_k`), `scale` `"zscore"`/`"none"`, `seed`, `fillna`, `base`. Cùng thuật toán với phân tích `kmeans` (Workflow E) — dùng biến này trong banner để profile phân khúc |
 
 Filter (ở derived.json lẫn datatable.json) hỗ trợ thêm: `{"question": "S6", "range": [18, 24]}` (số,
 gồm 2 đầu, `null` = không giới hạn) và `{"not": <filter>}`. Định nghĩa sai (câu không tồn tại, tên trùng,
@@ -1528,6 +1530,59 @@ lại vào `datatable.json`).
 
 ---
 
+## Workflow E — Phân tích nâng cao (`analysis/analysis.json` → `vX/analysis.xlsx`)
+
+Khi user cần penalty/JAR, PSM (Van Westendorp), tương quan, hồi quy, key driver, correspondence map
+hoặc phân khúc k-means: tạo/sửa `output/SURVEY_NAME/analysis/analysis.json` (mảng, mỗi phần tử 1 phân
+tích = 1 sheet) — **confirm với user trước** — rồi chạy:
+
+```bash
+python run_pipeline.py --output-dir output/SURVEY_NAME --version vX --analysis
+```
+(`--analysis path/to/file.json` để dùng file khác.) Chạy được riêng hoặc cùng lúc với bảng; dùng cùng data
+trong bộ nhớ với bảng (biến phái sinh, câu `_OE`, dataset stack). Output: `vX/analysis.xlsx` — sheet
+"Index" (link tới từng sheet) + mỗi phân tích 1 sheet (thông tin filter/weight/n, các bảng kết quả,
+biểu đồ cho PSM/KDA/CA/elbow). Chỉ dùng numpy/scipy — không cần cài thêm gì.
+
+**Key chung:** `type`, `name` (tên sheet, không trùng), `title`, `filter` (cú pháp filter datatable.json),
+`weight` (như table: cột trong data hoặc `weights.csv`, hoặc biến `rim_weight`), `dataset` (dataset stack).
+Biến tham chiếu = tên cột hoặc label câu: SA/NUM → 1 cột, MA → các cột 0/1, Matrix_SA → mỗi dòng 1 cột,
+multiplenumber → các cột category. Nhiều biến trong `y` → lấy trung bình theo dòng.
+
+```json
+[
+  { "type": "penalty", "name": "Penalty", "overall": "OL", "by": "PRODUCT", "dataset": "PT",
+    "min_pct": 0.2,
+    "attributes": [
+      { "question": "JAR_SWEET", "jar": [3] },
+      { "question": "JAR_SALT", "jar": [3], "label": "Độ mặn",
+        "groups": [ { "label": "Nhạt", "codes": [1, 2] }, { "label": "Mặn", "codes": [4, 5] } ] }
+    ] },
+  { "type": "psm", "name": "PSM", "too_cheap": "P1", "cheap": "P2", "expensive": "P3",
+    "too_expensive": "P4", "remove_outlier": true, "outlier_k": 1.5, "outlier_scale": "raw",
+    "invalid": "error" },
+  { "type": "correlation", "name": "Corr", "y": "OL", "x": ["Q5", "Q6"], "method": "pearson" },
+  { "type": "regression", "name": "Reg", "y": ["OL"], "x": ["Q5", "Q6", "Q7"] },
+  { "type": "kda", "name": "KDA", "y": "NPS", "x": ["IMG_1", "IMG_2", "IMG_3"],
+    "importance": "beta", "performance": ["PERF_1", "PERF_2", "PERF_3"] },
+  { "type": "ca", "name": "Brand map", "matrix": "Q_BRAND_IMAGE" },
+  { "type": "kmeans", "name": "Segments", "x": ["ATT"], "k": "auto", "max_k": 8 }
+]
+```
+
+| type | Kết quả | Ghi chú |
+|---|---|---|
+| `penalty` | Mỗi attribute × nhóm: base, % nhóm, mean OL nhóm vs JAR, penalty, weighted penalty, `flag` (% ≥ `min_pct` và penalty > 0) | `jar` bắt buộc. Thiếu `groups` → tự tạo "Too little"/"Too much" từ code dưới/trên JAR (bỏ 98/99). `by` → tách bảng theo từng code của câu đó (VD từng mẫu trong dataset stack) |
+| `psm` | 4 điểm giá PMC/OPP/IDP/PME + đường tích luỹ + biểu đồ | Đường: too_cheap/cheap = % trả lời ≥ giá, expensive/too_expensive = % ≤ giá. PMC = too_cheap×expensive, OPP = too_cheap×too_expensive, IDP = cheap×expensive, PME = cheap×too_expensive (giống dpkits). Người trả lời sai thứ tự (cần too_cheap < cheap < expensive < too_expensive) → **báo lỗi kèm task_id** (mặc định, `"invalid": "error"`) hoặc bỏ (`"drop"`). Outlier: Tukey `outlier_k`×IQR trên từng giá (`outlier_scale: "log"` cho giá lệch) |
+| `correlation` | r, p, n từng x với y | `pearson` (có weight) / `spearman` / `kendall`; bỏ cặp thiếu |
+| `regression` | n, R², adj R²; b, beta chuẩn hoá, SE, t, p, VIF | OLS (WLS nếu có weight), bỏ dòng thiếu. VIF > 5–10 → đa cộng tuyến, beta không ổn định — báo user |
+| `kda` | importance (beta hoặc `"importance": "correlation"`) × performance (mặc định mean của từng driver, hoặc `performance` = 1 cột/driver), z-score, góc phần tư (Key strength / Priority improvement / Secondary strength / Low priority) + scatter | Nhiều driver tương quan cao → dùng `"correlation"` |
+| `ca` | Inertia từng chiều, toạ độ brand + attribute, 3 attribute gần mỗi brand, bảng chéo + map | `"matrix"`: câu Matrix_MA brand × attribute; hoặc `"brand"` (SA) + `"attributes"` (MA, hoặc list cột 0/1) — VD trên dataset stack. Count có weight nếu có `weight` |
+| `kmeans` | Size, profile (mean từng biến theo cluster), WCSS theo k + elbow | `k` số hoặc `"auto"` (elbow trên 2..`max_k`), `scale` `"zscore"` (mặc định)/`"none"`, `seed` 42, `fillna`. Muốn dùng phân khúc trong bảng → thêm op `kmeans` cùng `x`/`k`/`seed` vào derived.json (ra đúng các nhóm như sheet) |
+
+Kết quả là số liệu thô để DP/CS đọc — khi tóm tắt cho user, nêu rõ n, filter, weight và hạn chế
+(VD n nhỏ, VIF cao, PSM bỏ bao nhiêu người, CA chỉ giải thích x% inertia ở 2 chiều đầu).
+
 ## Output structure
 ```
 output/SURVEY_NAME/
@@ -1544,9 +1599,12 @@ output/SURVEY_NAME/
 │   └── ft_coded.csv          ← binary coded output cho tất cả FT questions
 ├── datatable/                ← Claude manages this file
 │   └── datatable.json
+├── analysis/                 ← Claude quản lý (Workflow E, tuỳ chọn)
+│   └── analysis.json
 ├── v1/                       ← datatable.xlsx + chart_data.json + slides.pptx
 │   ├── datatable.xlsx
 │   ├── data.sav / data_code.xlsx / data_label.xlsx  ← chỉ khi chạy --export-data
+│   ├── analysis.xlsx         ← chỉ khi chạy --analysis (Workflow E)
 │   ├── chart_data.json       ← auto-generated by table step (feeds the appendix)
 │   └── slides.pptx           ← PPTX chart appendix (Workflow D)
 ├── v2/                       ← after user requests changes
@@ -1592,6 +1650,8 @@ output/SURVEY_NAME/
 | "import codeframe của coder" | `surveyflow-codeframe <file.xlsx> --data-dir output/SURVEY_NAME/data` (xem "Codeframe do coder làm tay") |
 | "tạo trọng số / rim weighting theo giới tính, tuổi" | Thêm `rim_weight` vào `data/derived.json` + `"weight": "<name>"` vào table item |
 | "product test / stack data nhiều mẫu" | Thêm `stack` vào `data/derived.json` + `"dataset": "<name>"` vào table item |
+| "chạy penalty / PSM / KDA / CA / hồi quy / tương quan / phân khúc" | Workflow E: thêm phân tích vào `analysis/analysis.json` → chạy `--analysis` |
+| "dùng phân khúc k-means trong bảng" | Thêm op `kmeans` vào `data/derived.json` (cùng x/k/seed với sheet phân tích) → dùng biến đó trong banner |
 | "xuất data SPSS / .sav / data theo label" | Chạy pipeline thêm `--export-data` → `vX/data.sav`, `data_code.xlsx`, `data_label.xlsx` |
 | "tạo appendix PPTX / chạy slides" | Workflow D: `--list-groups` để xem MỌI table + trạng thái `is_appendix` hiện tại; nếu chưa table nào đánh dấu → **hỏi user chạy bảng nào + option "All"** (xem "Hỏi user muốn chạy bảng nào") rồi ghi `is_appendix` trước khi chạy; format tự dùng `"default"` (không cần hỏi); nếu table chưa có `appendix_logo` thì hỏi user chọn logo Acecook/khách khác/không dùng trước (xem "Chọn logo khách hàng") |
 | "tạo appendix riêng theo từng brand/nhãn hàng" | Tạo nhiều table item trong `datatable.json`, mỗi item có `"is_appendix": true` + `sub_title` tự do (VD "Hảo Hảo", "Omachi") — appendix tự gộp thành 1 file, mỗi brand 1 group + 1 PowerPoint Section. Nếu cần lọc respondent theo brand cho cả table → dùng field **`"filter"`** cấp table (xem "Filter cấp table") thay vì lọc từng banner column |

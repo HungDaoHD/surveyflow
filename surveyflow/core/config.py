@@ -57,3 +57,6 @@ class PipelineConfig:
     derived_config:   Optional[str | list] = None
     skip_derived:     bool                 = False  # True → ignore derived.json and ft_coded.csv
     export_data:      bool                 = False  # True → write data.sav + data_code.xlsx + data_label.xlsx to vX/
+    # Advanced analysis → vX/analysis.xlsx. None = off; path or list = that config;
+    # True = {output_dir}/analysis/analysis.json.
+    analysis_config:  Optional[str | list | bool] = None

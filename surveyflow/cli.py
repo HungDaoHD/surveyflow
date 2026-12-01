@@ -200,6 +200,15 @@ def main(argv: list[str] | None = None) -> None:
              "data_code.xlsx + data_label.xlsx to the version folder, "
              "including derived variables and coded FT.",
     )
+    parser.add_argument(
+        "--analysis",
+        nargs="?",
+        const=True,
+        default=None,
+        help="Run advanced analyses (penalty, psm, correlation, regression, kda, ca, "
+             "kmeans) and write analysis.xlsx to the version folder. Optional path to "
+             "the config; default <output-dir>/analysis/analysis.json.",
+    )
     args = parser.parse_args(argv)
 
     output_dir = Path(args.output_dir)
@@ -271,6 +280,7 @@ def main(argv: list[str] | None = None) -> None:
         run_quality      = args.run_quality,
         run_appendix     = args.appendix,
         export_data      = args.export_data,
+        analysis_config  = args.analysis,
         lang             = args.lang,
         metadata_only    = args.metadata_only,
     )).run()
@@ -283,6 +293,8 @@ def main(argv: list[str] | None = None) -> None:
     print(f"  metadata : {result['metadata_path']}")
     for _k, _p in (result.get("export_paths") or {}).items():
         print(f"  export   : {_p}")
+    if "analysis_path" in result:
+        print(f"  analysis : {result['analysis_path']}")
     if "quality_report_path" in result:
         rpt = result["quality_report"]
         s   = rpt.get("summary", {})

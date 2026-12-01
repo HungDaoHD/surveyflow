@@ -71,3 +71,5 @@ documents
 !surveyflow/steps/appendix/chart_templates/*.xml
 !surveyflow/steps/appendix/chart_templates_default/*.xml
 !surveyflow/steps/appendix/appendix_templates/*.pptx
+# Archived files (not part of the package)
+old/

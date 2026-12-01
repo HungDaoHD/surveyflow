@@ -14,6 +14,9 @@ from openpyxl.utils import get_column_letter
 from surveyflow.core.base import Step
 from surveyflow.steps.table.banner_builder import BannerColumn, build_banner, nest_banner_with_matrix_rows, _letter, eval_filter
 from surveyflow.steps.table.table_generator import StubBlock, StubRow, RowGroupBlock, RankingBlock, compute_table
+from surveyflow.steps.table.sig_test import (
+    DEFAULT_MIN_BASE, DEFAULT_SIG_TOTAL, SigOptions, describe as sig_describe, validate_sheet_sig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +160,55 @@ def _banner_layout(banner_cols: list[BannerColumn], show_sig: bool) -> list[dict
     return slots
 
 
+# ── Sig-test config ──────────────────────────────────────────────────────────
+
+_SIG_ROW_TYPES = ("percent", "group", "mean")
+_SIG_SHEET_KEYS = ("levels", "method", "min_base", "sig_pairs", "p_adjust", "sig_total")
+
+
+def _sheet_sig_options(sheet: dict) -> dict:
+    """The sig-test keys of one tables[] sheet, with defaults filled in."""
+    return {
+        "levels":    sheet.get("levels", [90, 95]),
+        "method":    sheet.get("method", "independent"),
+        "min_base":  sheet.get("min_base", DEFAULT_MIN_BASE),
+        "sig_pairs": sheet.get("sig_pairs"),
+        "p_adjust":  sheet.get("p_adjust"),
+        "sig_total": sheet.get("sig_total", DEFAULT_SIG_TOTAL),
+    }
+
+
+def _sig_config_from_tables(cfg: dict, tag: str = "") -> dict:
+    """Build the sig_config used by compute_table() for one table item.
+
+    Sig marks are computed once per table item, so every enabled sig sheet of
+    the item must agree on the options (levels are unioned, as before). Each
+    sheet is validated first — invalid options raise SigConfigError.
+    """
+    paired_ok = bool(cfg.get("banner_matrix")) or cfg.get("matrix_orientation") == "horizontal"
+    sig_sheets = [t for t in cfg.get("tables", [])
+                  if t.get("show_sig") and t.get("enabled", True)]
+    if not sig_sheets:
+        return {"enabled": False, "levels": [90, 95], "method": "independent"}
+
+    levels: set = set()
+    chosen: dict | None = None
+    for t in sig_sheets:
+        validate_sheet_sig(t, paired_mode_available=paired_ok,
+                           where=f"{tag} sheet '{t.get('sheet', '?')}'")
+        o = _sheet_sig_options(t)
+        levels.update(o["levels"])
+        o.pop("levels")
+        if chosen is None:
+            chosen = o
+        elif o != chosen:
+            logger.warning(
+                "%s — sig sheets have different options %s vs %s; marks use the first sheet's",
+                tag, chosen, o,
+            )
+    return {"enabled": True, "levels": sorted(levels), **chosen}
+
+
 # ── Sheet writer ───────────────────────────────────────────────────────────────
 
 def _write_sheet(
@@ -168,12 +220,9 @@ def _write_sheet(
 ) -> None:
     cell_content = table_cfg.get("cell_content", "percentage")   # "count" | "percentage"
     show_sig     = table_cfg.get("show_sig", False)
-    # sig config comes from the sheet definition (levels + method per-sheet)
-    sig_cfg = {
-        "enabled": show_sig,
-        "levels":  table_cfg.get("levels", [90, 95]),
-        "method":  table_cfg.get("method", "independent"),
-    }
+    # sig legend comes from the sheet definition (the marks themselves were
+    # computed once per table item — see _sig_config_from_tables)
+    sig_opts = SigOptions.from_config({**_sheet_sig_options(table_cfg), "enabled": show_sig})
 
     _dec = table_cfg.get("decimal")
     pct_fmt = "0%" if _dec is None or _dec == 0 else ("0." + "0" * int(_dec) + "%")
@@ -213,14 +262,7 @@ def _write_sheet(
 
     # ── Row 4: sig test info (method + levels) ───────────────────────
     if show_sig:
-        lvls   = sig_cfg.get("levels", [90, 95])
-        method = sig_cfg.get("method", "independent").capitalize()
-        parts  = []
-        if 95 in lvls: parts.append("Uppercase = 95%")
-        if 90 in lvls: parts.append("lowercase = 90%")
-        _set(ws, 4, 1,
-             f"Sig test: {', '.join(parts)}    |    Method: {method}",
-             font=_NORMAL)
+        _set(ws, 4, 1, sig_describe(sig_opts), font=_NORMAL)
     ws.row_dimensions[4].height = 16
 
     # ── Row 5: banner GROUP labels ───────────────────────────────────
@@ -399,7 +441,7 @@ def _write_sheet(
                 thick  = slot["first_in_group"] and i > 0
 
                 if slot["kind"] == "sig":
-                    if stub_row.row_type == "percent" and show_sig:
+                    if stub_row.row_type in _SIG_ROW_TYPES and show_sig:
                         mark = stub_row.sig_marks.get(bc_idx, "")
                         _set(ws, r, col, mark or None,
                              font=_RED if mark else _NORMAL,
@@ -606,18 +648,7 @@ class TableStep(Step):
             else:
                 table_df = df
 
-            # Derive sig_config from tables array: union of levels across all enabled sig sheets.
-            _sig_levels: set = set()
-            _sig_method = "independent"
-            for _tbl in cfg.get("tables", []):
-                if _tbl.get("show_sig") and _tbl.get("enabled", True):
-                    _sig_levels.update(_tbl.get("levels", [90, 95]))
-                    _sig_method = _tbl.get("method", "independent")
-            sig_config = {
-                "enabled": bool(_sig_levels),
-                "levels":  sorted(_sig_levels) if _sig_levels else [90, 95],
-                "method":  _sig_method,
-            }
+            sig_config = _sig_config_from_tables(cfg, tag)
 
             t0 = time.perf_counter()
             logger.info("%s — building banner …", tag)

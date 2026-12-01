@@ -12,6 +12,9 @@ from scipy import stats as _scipy_stats
 logger = logging.getLogger(__name__)
 
 from surveyflow.steps.table.banner_builder import BannerColumn, _ma_col_map
+from surveyflow.steps.table.sig_test import (
+    SigOptions, indicator_sampler, ma_union_sampler, run_sig, value_sampler,
+)
 
 CODEABLE_TYPES  = {"SA", "MA", "ranking"}
 MATRIX_TYPES    = {"Matrix_SA", "Matrix_MA", "Matrix_NUM"}
@@ -298,132 +301,11 @@ def _compute_sig_marks(
     banner_cols: list[BannerColumn],
     sig_config: dict,
 ) -> dict[int, str]:
-    """Paired or independent-samples t-test for proportions.
-
-    sig_config keys
-    ---------------
-    enabled : bool
-    levels  : list[int]  — subset of [90, 95]
-    method  : str        — "independent" (default) | "related"
-
-    Rules
-    -----
-    1. Skip Total columns (is_total=True)
-    2. Only compare columns within the same banner group
-    3. Letters reset to A within each group
-    4. Uppercase = 95 % level, lowercase = 90 % level
-
-    independent
-        Welch's two-sample t-test (ttest_ind, equal_var=False).
-        Appropriate when the two banner groups have different respondents
-        (e.g. Male vs Female).
-
-    related
-        Paired t-test (ttest_rel) on the intersection of respondents
-        present in *both* banner masks.
-        Appropriate when the same respondents can appear in both groups
-        (e.g. overlapping demographic segments).
-        Groups with no overlapping respondents are skipped.
-    """
-    result: dict[int, str] = {i: "" for i in range(len(banner_cols))}
-    if not sig_config.get("enabled", False):
-        return result
-
-    levels  = sig_config.get("levels", [95])
-    method  = sig_config.get("method", "independent")   # "independent" | "related"
-    alpha95 = 0.05 if 95 in levels else None
-    alpha90 = 0.10 if 90 in levels else None
-
-    # ── Performance optimisation ────────────────────────────────────────────
-    # Pre-compute a single numeric Series for *this* column (avoid slicing
-    # all 1000+ columns of the DataFrame on every banner-pair call).
-    code_int   = int(code)
-    col_num    = pd.to_numeric(df[col], errors="coerce").fillna(-1)
-
-    # Pre-compute the binary (0/1) array for every non-total banner column.
-    bc_arrs: dict[int, np.ndarray] = {}
-    for i, bc in enumerate(banner_cols):
-        if bc.is_total:
-            continue
-        bc_arrs[i] = (col_num[bc.mask] == code_int).astype(float).to_numpy()
-    # ────────────────────────────────────────────────────────────────────────
-
-    # Group non-total column indices for pairwise comparison.
-    # sig_direction=="rows" (default): compare within same demographic group
-    # sig_direction=="columns": compare across demographics within the same brand
-    sig_direction = sig_config.get("sig_direction", "rows")
-    col_letters   = sig_config.get("col_letters")  # {banner_idx: letter} for "columns" mode
-
-    groups: dict[str, list[int]] = {}
-    for i, bc in enumerate(banner_cols):
-        if bc.is_total:
-            continue
-        if sig_direction == "columns":
-            if getattr(bc, "from_total", False):
-                continue
-            key = bc.matrix_row_code or (
-                "|".join(bc.matrix_row_codes) if bc.matrix_row_codes else bc.subgroup_label
-            )
-        else:
-            key = bc.group_label + ("|" + "|".join(bc.level_labels) if bc.level_labels else "")
-        groups.setdefault(key, []).append(i)
-
-    marks: dict[int, list[str]] = {i: [] for i in range(len(banner_cols))}
-
-    # Suppress scipy precision-loss warning once for all pairs (moving
-    # warnings.catch_warnings outside the loop avoids repeated context-manager
-    # overhead — previously the dominant cost for large banner × code grids).
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message="Precision loss occurred",
-            category=RuntimeWarning,
-        )
-        for grp_indices in groups.values():
-            for a in range(len(grp_indices)):
-                for b in range(a + 1, len(grp_indices)):
-                    i1, i2 = grp_indices[a], grp_indices[b]
-                    bc1, bc2 = banner_cols[i1], banner_cols[i2]
-
-                    try:
-                        if method == "related":
-                            # Paired t-test — only respondents present in BOTH groups.
-                            # Need per-respondent arrays aligned on the intersection,
-                            # so we slice col_num (single Series) rather than the full df.
-                            both_mask = bc1.mask & bc2.mask
-                            if int(both_mask.sum()) < 2:
-                                continue
-                            arr1 = (col_num[both_mask] == code_int).astype(float).to_numpy()
-                            arr2 = arr1  # same column → identical values in both contexts
-                            t_stat, p_val = _scipy_stats.ttest_rel(arr1, arr2)
-                        else:
-                            # Independent (Welch's) t-test — reuse pre-computed arrays.
-                            arr1 = bc_arrs.get(i1)
-                            arr2 = bc_arrs.get(i2)
-                            if arr1 is None or arr2 is None:
-                                continue
-                            if len(arr1) < 2 or len(arr2) < 2:
-                                continue
-                            t_stat, p_val = _scipy_stats.ttest_ind(
-                                arr1, arr2, equal_var=False
-                            )
-                    except Exception:
-                        continue
-
-                    if np.isnan(p_val):
-                        continue
-
-                    # winner (higher proportion) gets the loser's letter
-                    winner = i1 if t_stat > 0 else i2
-                    loser  = i2 if t_stat > 0 else i1
-                    loser_letter = (col_letters or {}).get(loser, banner_cols[loser].letter)
-
-                    if alpha95 and p_val < alpha95:
-                        marks[winner].append(loser_letter.upper())
-                    elif alpha90 and p_val < alpha90:
-                        marks[winner].append(loser_letter.lower())
-
-    return {i: "".join(marks[i]) for i in range(len(banner_cols))}
+    """Sig marks for one code of one column (MA binary column, ranking
+    position column, ...). Thin wrapper over ``sig_test.run_sig``; see that
+    module for the options (levels, min_base, sig_pairs, p_adjust, sig_total).
+    Base = respondents who answered *col* within each banner column."""
+    return _compute_sig_for_col(col, [code], df, banner_cols, sig_config)[code]
 
 
 def _compute_sig_for_col(
@@ -433,128 +315,67 @@ def _compute_sig_for_col(
     banner_cols: list[BannerColumn],
     sig_config: dict,
 ) -> dict[str, dict[int, str]]:
-    """Vectorized sig test for ALL codes of a single SA column in one pass.
-
-    Faster than calling _compute_sig_marks per code because:
-    - col_num computed once (not once per code)
-    - col_num[bc.mask] sliced once per banner col (not once per code per banner col)
-    - Welch's t-test vectorized across all codes per pair via numpy broadcasting,
-      replacing scipy ttest_ind calls (K scipy calls → 1 numpy op per pair)
-
-    Applies to SA questions and Matrix_SA sub-questions where all codes share
-    the same rawdata column.  For MA (each code has its own binary column) the
-    per-code _compute_sig_marks path is unchanged.
+    """Sig marks for every code of a single-column question (SA, Matrix_SA
+    sub-question, MA binary column) in one vectorised pass.
 
     Returns: {code_str: {banner_idx: mark_str}}
     """
-    n_cols  = len(banner_cols)
-    _empty  = {c: {i: "" for i in range(n_cols)} for c in codes}
-    if not sig_config.get("enabled", False) or not codes:
-        return _empty
+    opts = SigOptions.from_config(sig_config)
+    if not opts.enabled or not codes or col not in df.columns:
+        return {c: {i: "" for i in range(len(banner_cols))} for c in codes}
+    sampler = indicator_sampler(df[col], [{float(c)} for c in codes])
+    marks = run_sig(banner_cols, opts, sampler, len(codes))
+    return dict(zip(codes, marks))
 
-    levels  = sig_config.get("levels", [95])
-    method  = sig_config.get("method", "independent")
-    alpha95 = 0.05 if 95 in levels else None
-    alpha90 = 0.10 if 90 in levels else None
 
-    # ── Pre-compute once per column ───────────────────────────────────────────
-    col_num   = pd.to_numeric(df[col], errors="coerce").fillna(-1)
-    code_ints = np.array([int(c) for c in codes], dtype=np.float64)  # (K,)
+def _compute_sig_group(
+    col: str,
+    group_codes: list[str],
+    df: pd.DataFrame,
+    banner_cols: list[BannerColumn],
+    sig_config: dict,
+) -> dict[int, str]:
+    """Sig marks for a group row (T2B/B2B/net) of a single-column SA question:
+    1 = answer is any of *group_codes*."""
+    opts = SigOptions.from_config(sig_config)
+    if not opts.enabled or not group_codes or col not in df.columns:
+        return {}
+    sampler = indicator_sampler(df[col], [{float(c) for c in group_codes}])
+    return run_sig(banner_cols, opts, sampler, 1)[0]
 
-    # Per banner col: slice col_num (shared across all codes)
-    bc_slices: dict[int, np.ndarray] = {
-        i: col_num[bc.mask].to_numpy()
-        for i, bc in enumerate(banner_cols) if not bc.is_total
-    }
-    # ─────────────────────────────────────────────────────────────────────────
 
-    sig_direction = sig_config.get("sig_direction", "rows")
-    col_letters   = sig_config.get("col_letters")
+def _compute_sig_ma_group(
+    rawdata_cols: list,
+    group_codes: list[str],
+    df: pd.DataFrame,
+    banner_cols: list[BannerColumn],
+    sig_config: dict,
+) -> dict[int, str]:
+    """Sig marks for a net/combine row of a binary-format MA question:
+    1 = respondent selected any of *group_codes*; base = respondents with any
+    non-NaN binary column (same as _base_count_ma)."""
+    opts = SigOptions.from_config(sig_config)
+    if not opts.enabled or not group_codes:
+        return {}
+    all_cols = [c for c in rawdata_cols if c in df.columns]
+    cm = _ma_col_map(rawdata_cols)
+    sel = [cm[c] for c in group_codes if c in cm and cm[c] in df.columns]
+    if not all_cols or not sel:
+        return {}
+    return run_sig(banner_cols, opts, ma_union_sampler(df[all_cols], sel), 1)[0]
 
-    groups: dict[str, list[int]] = {}
-    for i, bc in enumerate(banner_cols):
-        if bc.is_total:
-            continue
-        if sig_direction == "columns":
-            if getattr(bc, "from_total", False):
-                continue
-            key = bc.matrix_row_code or (
-                "|".join(bc.matrix_row_codes) if bc.matrix_row_codes else bc.subgroup_label
-            )
-        else:
-            key = bc.group_label + ("|" + "|".join(bc.level_labels) if bc.level_labels else "")
-        groups.setdefault(key, []).append(i)
 
-    K = len(codes)
-    marks: dict[str, dict[int, list[str]]] = {c: {i: [] for i in range(n_cols)} for c in codes}
-
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="Precision loss occurred", category=RuntimeWarning)
-
-        for grp_indices in groups.values():
-            for a in range(len(grp_indices)):
-                for b in range(a + 1, len(grp_indices)):
-                    i1, i2 = grp_indices[a], grp_indices[b]
-                    s1 = bc_slices.get(i1)
-                    s2 = bc_slices.get(i2)
-                    if s1 is None or s2 is None:
-                        continue
-                    n1, n2 = len(s1), len(s2)
-                    if n1 < 2 or n2 < 2:
-                        continue
-
-                    if method == "related":
-                        # same column → responses identical for both groups →
-                        # difference is always 0 → no meaningful test; skip.
-                        continue
-
-                    try:
-                        # ── Vectorized Welch's t-test across all K codes at once ──
-                        # arr_j shape: (n_j, K)  — row=respondent, col=code
-                        arr1 = (s1[:, None] == code_ints).astype(np.float64)
-                        arr2 = (s2[:, None] == code_ints).astype(np.float64)
-
-                        m1, m2 = arr1.mean(0), arr2.mean(0)       # (K,)
-                        v1 = arr1.var(0, ddof=1) if n1 > 1 else np.zeros(K)
-                        v2 = arr2.var(0, ddof=1) if n2 > 1 else np.zeros(K)
-
-                        v1n, v2n = v1 / n1, v2 / n2
-                        se    = np.sqrt(v1n + v2n)                # (K,)
-                        valid = se > 0
-
-                        t_stats = np.where(valid, (m1 - m2) / np.where(valid, se, 1.0), 0.0)
-
-                        # Welch-Satterthwaite degrees of freedom
-                        denom = (v1n ** 2 / (n1 - 1)) + (v2n ** 2 / (n2 - 1))
-                        df_w  = np.where(
-                            denom > 0,
-                            (v1n + v2n) ** 2 / np.where(denom > 0, denom, 1.0),
-                            1.0,
-                        )
-
-                        # scipy.stats.t.sf accepts array x and array df
-                        p_vals = np.where(
-                            valid,
-                            2.0 * _scipy_stats.t.sf(np.abs(t_stats), df=df_w),
-                            np.nan,
-                        )
-                    except Exception:
-                        continue
-
-                    for k in range(K):
-                        p_val  = p_vals[k]
-                        t_stat = t_stats[k]
-                        if np.isnan(p_val):
-                            continue
-                        winner = i1 if t_stat > 0 else i2
-                        loser  = i2 if t_stat > 0 else i1
-                        letter = (col_letters or {}).get(loser, banner_cols[loser].letter)
-                        if alpha95 and p_val < alpha95:
-                            marks[codes[k]][winner].append(letter.upper())
-                        elif alpha90 and p_val < alpha90:
-                            marks[codes[k]][winner].append(letter.lower())
-
-    return {c: {i: "".join(marks[c][i]) for i in range(n_cols)} for c in codes}
+def _compute_sig_mean(
+    values: pd.Series,
+    banner_cols: list[BannerColumn],
+    sig_config: dict,
+) -> dict[int, str]:
+    """Sig marks for a mean row. *values* = per-respondent score aligned to
+    df (factor-mapped code for SA, raw value for NUM); NaN = not answered."""
+    opts = SigOptions.from_config(sig_config)
+    if not opts.enabled:
+        return {}
+    return run_sig(banner_cols, opts, value_sampler(values), 1)[0]
 
 
 def _compute_sig_paired_mode(
@@ -564,109 +385,35 @@ def _compute_sig_paired_mode(
     col_fn,       # callable: BannerColumn -> str | None
     sig_config: dict,
 ) -> "dict[str, dict[int, str]]":
-    """Sig test for paired-mode (matrix_orientation=horizontal) questions.
-
-    Each banner column reads from a *different* data column (col_fn maps bc →
-    actual df column).  Only banner columns with a single matrix_row_code are
-    tested; grouped row_codes columns are skipped.
+    """Sig test for paired-mode (banner_matrix / matrix_orientation=horizontal)
+    questions: each banner column reads a *different* data column (one per
+    brand), so ``method: "related"`` runs a paired t-test on respondents who
+    answered both brand columns. Only columns with a single matrix_row_code
+    are tested; grouped row_codes columns are skipped.
     """
     n_cols = len(banner_cols)
-    empty  = {c: {i: "" for i in range(n_cols)} for c in codes}
-    if not sig_config.get("enabled", False) or not codes:
-        return empty
+    opts = SigOptions.from_config(sig_config)
+    if not opts.enabled or not codes:
+        return {c: {i: "" for i in range(n_cols)} for c in codes}
 
-    levels  = sig_config.get("levels", [95])
-    method  = sig_config.get("method", "independent")
-    alpha95 = 0.05 if 95 in levels else None
-    alpha90 = 0.10 if 90 in levels else None
-    sig_direction = sig_config.get("sig_direction", "rows")
-    col_letters   = sig_config.get("col_letters")
-
-    code_ints = np.array([int(c) for c in codes], dtype=np.float64)
-    K = len(codes)
-
-    # Pre-compute per-banner column numeric array (only single row_code cols).
-    bc_arrs: dict[int, np.ndarray] = {}
+    targets = [{float(c)} for c in codes]
+    samplers: dict[int, object] = {}
     for i, bc in enumerate(banner_cols):
         if bc.is_total or bc.matrix_row_codes is not None:
             continue
         col = col_fn(bc)
         if col is None or col not in df.columns:
             continue
-        bc_arrs[i] = pd.to_numeric(df[col][bc.mask], errors="coerce").fillna(-1).to_numpy()
+        samplers[i] = indicator_sampler(df[col], targets)
 
-    # Build comparison groups.
-    groups: dict[str, list[int]] = {}
-    for i, bc in enumerate(banner_cols):
-        if bc.is_total or bc.matrix_row_codes is not None:
-            continue
-        if i not in bc_arrs:
-            continue
-        if sig_direction == "columns":
-            if getattr(bc, "from_total", False):
-                continue
-            key = bc.matrix_row_code or bc.subgroup_label
-        else:
-            key = bc.group_label + ("|" + "|".join(bc.level_labels) if bc.level_labels else "")
-        groups.setdefault(key, []).append(i)
-
-    marks: dict[str, dict[int, list[str]]] = {c: {i: [] for i in range(n_cols)} for c in codes}
-
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="Precision loss occurred", category=RuntimeWarning)
-        for grp_indices in groups.values():
-            for a in range(len(grp_indices)):
-                for b in range(a + 1, len(grp_indices)):
-                    i1, i2 = grp_indices[a], grp_indices[b]
-                    s1 = bc_arrs.get(i1)
-                    s2 = bc_arrs.get(i2)
-                    if s1 is None or s2 is None:
-                        continue
-                    n1, n2 = len(s1), len(s2)
-                    if n1 < 2 or n2 < 2:
-                        continue
-
-                    try:
-                        arr1 = (s1[:, None] == code_ints).astype(np.float64)
-                        arr2 = (s2[:, None] == code_ints).astype(np.float64)
-
-                        if method == "related" and n1 == n2:
-                            diff   = arr1 - arr2
-                            m_diff = diff.mean(0)
-                            s_diff = diff.std(0, ddof=1) if n1 > 1 else np.zeros(K)
-                            se     = s_diff / np.sqrt(n1)
-                            valid  = se > 0
-                            t_stats = np.where(valid, m_diff / np.where(valid, se, 1.0), 0.0)
-                            df_w    = np.full(K, float(n1 - 1))
-                        else:
-                            m1, m2 = arr1.mean(0), arr2.mean(0)
-                            v1 = arr1.var(0, ddof=1) if n1 > 1 else np.zeros(K)
-                            v2 = arr2.var(0, ddof=1) if n2 > 1 else np.zeros(K)
-                            v1n, v2n = v1 / n1, v2 / n2
-                            se = np.sqrt(v1n + v2n)
-                            valid = se > 0
-                            t_stats = np.where(valid, (m1 - m2) / np.where(valid, se, 1.0), 0.0)
-                            denom = (v1n ** 2 / (n1 - 1)) + (v2n ** 2 / (n2 - 1))
-                            df_w  = np.where(denom > 0, (v1n + v2n) ** 2 / np.where(denom > 0, denom, 1.0), 1.0)
-
-                        p_vals = np.where(valid, 2.0 * _scipy_stats.t.sf(np.abs(t_stats), df=df_w), np.nan)
-                    except Exception:
-                        continue
-
-                    for k in range(K):
-                        p_val  = p_vals[k]
-                        t_stat = t_stats[k]
-                        if np.isnan(p_val):
-                            continue
-                        winner = i1 if t_stat > 0 else i2
-                        loser  = i2 if t_stat > 0 else i1
-                        letter = (col_letters or {}).get(loser, banner_cols[loser].letter)
-                        if alpha95 and p_val < alpha95:
-                            marks[codes[k]][winner].append(letter.upper())
-                        elif alpha90 and p_val < alpha90:
-                            marks[codes[k]][winner].append(letter.lower())
-
-    return {c: {i: "".join(marks[c][i]) for i in range(n_cols)} for c in codes}
+    marks = run_sig(
+        banner_cols, opts,
+        lambda i, mask: samplers[i](i, mask),
+        len(codes),
+        eligible=lambda i: i in samplers,
+        paired_test=(opts.method == "related"),
+    )
+    return dict(zip(codes, marks))
 
 
 # ── New-format helpers ─────────────────────────────────────────────────────────
@@ -704,6 +451,17 @@ def _code_count_ma(sub: pd.DataFrame, rawdata_cols: list, code: str) -> int:
     if col is None or col not in sub.columns:
         return 0
     return int((pd.to_numeric(sub[col], errors="coerce") == 1).sum())
+
+
+def _code_count_ma_union(sub: pd.DataFrame, rawdata_cols: list, codes: list[str]) -> int:
+    """Respondents selecting ANY of *codes* in binary-format MA (net/combine
+    rows). Counts each respondent once — summing per-code counts would count
+    a respondent who picked 2 codes of the net twice."""
+    cm = _ma_col_map(rawdata_cols)
+    cols = [cm[c] for c in codes if c in cm and cm[c] in sub.columns]
+    if not cols:
+        return 0
+    return int((sub[cols].apply(pd.to_numeric, errors="coerce") == 1).any(axis=1).sum())
 
 
 # ── Count helpers ──────────────────────────────────────────────────────────────
@@ -991,9 +749,14 @@ def _compute_row_group(
                         return StubRow(label=_choice_label(col_choices, code, lang), row_type="percent", counts=cnts_, values=pcts_, sig_marks=sig_, code=code)
 
                     def _rg_grp_row(grp_codes: list[str], label: str) -> StubRow:
-                        g_cnts: dict[int, int]   = {i: sum(_batch[i].get(c, 0) for c in grp_codes) for i in range(nb)}
+                        if is_sub_ma:
+                            g_cnts: dict[int, int] = {i: _code_count_ma_union(sub_dfs[i], sub_raw_cols, grp_codes) for i in range(nb)}
+                            g_sig = _compute_sig_ma_group(sub_raw_cols, grp_codes, df, banner_cols, sig_config)
+                        else:
+                            g_cnts = {i: sum(_batch[i].get(c, 0) for c in grp_codes) for i in range(nb)}
+                            g_sig = _compute_sig_group(sub_col, grp_codes, df, banner_cols, sig_config)
                         g_pcts: dict[int, float] = {i: g_cnts[i] / sub_bases[i] if sub_bases[i] else 0.0 for i in range(nb)}
-                        return StubRow(label=label, row_type="group", counts=g_cnts, values=g_pcts)
+                        return StubRow(label=label, row_type="group", counts=g_cnts, values=g_pcts, sig_marks=g_sig)
 
                     if _is_unified_choices(_choices_cfg_rg):
                         sub_rows.extend(_render_unified_choices_rows(
@@ -1264,9 +1027,14 @@ def compute_table(
                         return StubRow(label=_clabel(col_choices, code), row_type="percent", counts=cnts_, values=pcts_, sig_marks=sig_, code=code)
 
                     def _sr_grp_row(grp_codes: list[str], label: str) -> StubRow:
-                        g_cnts: dict[int, int]   = {i: sum(_batch[i].get(c, 0) for c in grp_codes) for i in range(n)}
+                        if is_sub_ma:
+                            g_cnts: dict[int, int] = {i: _code_count_ma_union(sub_dfs[i], sub_raw_cols, grp_codes) for i in range(n)}
+                            g_sig = _compute_sig_ma_group(sub_raw_cols, grp_codes, df, banner_cols, sig_config)
+                        else:
+                            g_cnts = {i: sum(_batch[i].get(c, 0) for c in grp_codes) for i in range(n)}
+                            g_sig = _compute_sig_group(sub_col, grp_codes, df, banner_cols, sig_config)
                         g_pcts: dict[int, float] = {i: g_cnts[i] / sub_bases[i] if sub_bases[i] else 0.0 for i in range(n)}
-                        return StubRow(label=label, row_type="group", counts=g_cnts, values=g_pcts)
+                        return StubRow(label=label, row_type="group", counts=g_cnts, values=g_pcts, sig_marks=g_sig)
 
                     if _is_unified_choices(_choices_cfg_sr):
                         sub_rows.extend(_render_unified_choices_rows(
@@ -1350,6 +1118,15 @@ def compute_table(
                 col = _paired_col(rc)
                 return _code_count_sc(sub_df, col, code) if col in sub_df.columns else 0
 
+            def _paired_grp_cnt(sub_df, rc: str, codes: list[str]) -> int:
+                """Net/combine count for one matrix row: MA counts each
+                respondent once (union); SA codes are mutually exclusive."""
+                sm = next((s for s in q_meta.get("sub_questions", {}).values()
+                           if str(s.get("row_index", "")) == rc), None)
+                if sub_atype == "MA" and sm:
+                    return _code_count_ma_union(sub_df, sm.get("rawdata_columns", []), codes)
+                return sum(_paired_cnt(sub_df, rc, c) for c in codes)
+
             paired_bases: dict[int, int] = {}
             for i, bc in enumerate(banner_cols):
                 if bc.matrix_row_code is not None:
@@ -1399,7 +1176,15 @@ def compute_table(
                         return StubRow(label=_clabel(col_choices, code), row_type="percent", counts=cnts_, values=pcts_, sig_marks=sig_, code=code)
 
                     def _p_grp_row(grp_codes: list[str], label: str) -> StubRow:
-                        g_cnts: dict[int, int]   = {i: sum(_p_cnt_for_code(c).get(i, 0) for c in grp_codes) for i in range(n)}
+                        g_cnts: dict[int, int] = {}
+                        for _i, _bc in enumerate(banner_cols):
+                            if _bc.matrix_row_code is not None:
+                                g_cnts[_i] = _paired_grp_cnt(sub_dfs[_i], _bc.matrix_row_code, grp_codes)
+                            elif _bc.matrix_row_codes is not None:
+                                g_cnts[_i] = sum(_paired_grp_cnt(sub_dfs[_i], rc, grp_codes)
+                                                 for rc in _bc.matrix_row_codes)
+                            else:
+                                g_cnts[_i] = 0
                         g_pcts: dict[int, float] = {i: g_cnts[i] / paired_bases[i] if paired_bases[i] else 0.0 for i in range(n)}
                         return StubRow(label=label, row_type="group", counts=g_cnts, values=g_pcts)
 
@@ -1478,9 +1263,14 @@ def compute_table(
                             return StubRow(label=_clabel(col_choices, code), row_type="percent", counts=cnts_, values=pcts_, sig_marks=sig_, code=code)
 
                         def _mx_grp_row(grp_codes: list[str], label: str) -> StubRow:
-                            g_cnts: dict[int, int]   = {i: sum(_batch[i].get(c, 0) for c in grp_codes) for i in range(n)}
+                            if is_sub_ma:
+                                g_cnts: dict[int, int] = {i: _code_count_ma_union(sub_dfs[i], sub_raw_cols, grp_codes) for i in range(n)}
+                                g_sig = _compute_sig_ma_group(sub_raw_cols, grp_codes, df, banner_cols, sig_config)
+                            else:
+                                g_cnts = {i: sum(_batch[i].get(c, 0) for c in grp_codes) for i in range(n)}
+                                g_sig = _compute_sig_group(sub_col, grp_codes, df, banner_cols, sig_config)
                             g_pcts: dict[int, float] = {i: g_cnts[i] / sub_bases[i] if sub_bases[i] else 0.0 for i in range(n)}
-                            return StubRow(label=label, row_type="group", counts=g_cnts, values=g_pcts)
+                            return StubRow(label=label, row_type="group", counts=g_cnts, values=g_pcts, sig_marks=g_sig)
 
                         if _is_unified_choices(_choices_cfg_mx):
                             sub_rows.extend(_render_unified_choices_rows(
@@ -1986,7 +1776,8 @@ def compute_table(
                     _pcts: dict[int, float] = {}
                     for _i in range(n):
                         _base = bases[_i]
-                        _cnt  = sum(_batch[_i][c] for c in target)
+                        _cnt  = (_code_count_ma_union(sub_dfs[_i], ma_raw_cols, target) if is_ma
+                                 else sum(_batch[_i][c] for c in target))
                         _cnts[_i] = _cnt
                         _pcts[_i] = _cnt / _base if _base else 0.0
                     return _cnts, _pcts
@@ -2005,7 +1796,11 @@ def compute_table(
                 if _is_unified_choices(_choices_cfg):
                     def _sa_grp_row(grp_codes: list[str], label: str) -> StubRow:
                         g_cnts, g_pcts = _cnt_pct_union(grp_codes)
-                        return StubRow(label=label, row_type="group", counts=g_cnts, values=g_pcts)
+                        g_sig = (_compute_sig_ma_group(ma_raw_cols, grp_codes, df, banner_cols, sig_config)
+                                 if is_ma else
+                                 _compute_sig_group(q_col, grp_codes, df, banner_cols, sig_config))
+                        return StubRow(label=label, row_type="group", counts=g_cnts,
+                                       values=g_pcts, sig_marks=g_sig)
                     rows.extend(_render_unified_choices_rows(
                         _choices_cfg, sorted_codes, set(choices_i18n),
                         _sa_pct_row, _sa_grp_row,
@@ -2024,6 +1819,9 @@ def compute_table(
                         rows.append(StubRow(
                             label=grp["label"], row_type="group",
                             counts=g_cnts, values=g_pcts,
+                            sig_marks=(_compute_sig_ma_group(ma_raw_cols, grp_codes, df, banner_cols, sig_config)
+                                       if is_ma else
+                                       _compute_sig_group(q_col, grp_codes, df, banner_cols, sig_config)),
                         ))
                         if grp.get("type", "combine") == "netted":
                             for code in grp_codes:
@@ -2058,8 +1856,8 @@ def compute_table(
                         nps_vals[i] = 0.0
                         continue
                     if is_ma:
-                        p_cnt = sum(_code_count_ma(sub_dfs[i], ma_raw_cols, c) for c in _nps_p_codes)
-                        d_cnt = sum(_code_count_ma(sub_dfs[i], ma_raw_cols, c) for c in _nps_d_codes)
+                        p_cnt = _code_count_ma_union(sub_dfs[i], ma_raw_cols, _nps_p_codes)
+                        d_cnt = _code_count_ma_union(sub_dfs[i], ma_raw_cols, _nps_d_codes)
                     else:
                         p_cnt = sum(_code_count_sc(sub_dfs[i], q_col, c) for c in _nps_p_codes)
                         d_cnt = sum(_code_count_sc(sub_dfs[i], q_col, c) for c in _nps_d_codes)
@@ -2149,10 +1947,20 @@ def compute_table(
                             stat_vals[i] = round(float(numeric.min()), 2)
                         elif stat == "max":
                             stat_vals[i] = round(float(numeric.max()), 2)
+                    mean_sig: dict[int, str] = {}
+                    if stat == "mean" and sig_config.get("enabled") and q_col in df.columns:
+                        _all = pd.to_numeric(df[q_col], errors="coerce")
+                        if mean_factor:
+                            _all = _all.map(
+                                lambda v: np.nan if pd.isna(v)
+                                else mean_factor.get(str(int(v)), mean_factor.get(int(v)))
+                            ).astype(float)
+                        mean_sig = _compute_sig_mean(_all, banner_cols, sig_config)
                     rows.append(StubRow(
                         label=STAT_LABELS[stat], row_type=stat,
                         counts={i: 0 for i in stat_vals},
                         values=stat_vals,
+                        sig_marks=mean_sig,
                     ))
 
         blocks.append(StubBlock(

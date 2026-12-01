@@ -1055,7 +1055,28 @@ Câu `answer_type: "ranking"` (PVV xếp hạng N items) **mặc định luôn t
 - **Sig test config** đặt **trên từng sheet** (không dùng block `significance_test` cấp trên nữa):
   - `show_sig: true` → bật sig test cho sheet đó
   - `levels` (optional, default `[90, 95]`) → danh sách confidence levels
-  - `method` (optional, default `"independent"`) → `"independent"` (Welch's) hoặc `"related"` (paired)
+  - `method` (optional, default `"independent"`) → `"independent"` (Welch's t-test) hoặc `"related"` (paired t-test).
+    `"related"` **chỉ hợp lệ** khi table có `banner_matrix` hoặc `"matrix_orientation": "horizontal"` (cột brand
+    của cùng respondent). Dùng ở table thường → pipeline **báo lỗi và dừng**. Trong table matrix, các câu không
+    phải matrix vẫn test bằng Welch.
+  - `min_base` (optional, default `30`) → bỏ qua cặp cột khi 1 trong 2 cột có ít hơn N người **trả lời câu đó**.
+  - `sig_pairs` (optional, default tất cả cặp) → chỉ so các cặp ký tự liệt kê, VD `[["A","B"], ["B","C"]]`.
+    Ký tự đánh riêng trong từng nhóm banner; cùng 1 `sig_pairs` áp dụng cho mọi nhóm.
+  - `p_adjust` (optional, default `null`) → `"bonferroni"` / `"holm"` / `"fdr_bh"`: hiệu chỉnh p-value khi so
+    nhiều cặp. Họ hiệu chỉnh = các cặp thực sự được test trên cùng 1 dòng trong cùng 1 nhóm banner.
+  - `sig_total` (optional, default `"vs_rest"`) → cách test cột "Total" do `show_total` sinh ra:
+    `"vs_rest"` (mặc định: Total vs X = (Total trừ X) vs X), `"overlap"` (cách cũ trước 0.9: test như cột độc
+    lập dù mẫu chồng nhau), `"none"` (không test cột Total). Cột Total chung đầu bảng (không có ký tự) không bao giờ test.
+  - Base của sig = số người **trả lời câu** trong cột (giống base của %), không tính người bị skip.
+  - Ký tự sig hiện ở dòng % từng code, dòng group/net (SA lẫn MA, kể cả matrix/row_group) và dòng `Mean`
+    (SA có `factor`, NUM). Chưa có sig cho NPS, std/se, và group ở paired mode (`banner_matrix`/horizontal).
+  - Dòng net/combine của câu **MA** đếm **số người** chọn ít nhất 1 code trong nhóm (không cộng count từng code),
+    nên % net không bao giờ vượt base.
+  - Muốn "Total vs phần còn lại" (VD Total / Class A / B / C: Total vs A = (B + C) vs A): banner entry phải có
+    `"show_total": true` (để Total có ký tự trong cùng nhóm); `"sig_total": "vs_rest"` là mặc định, không cần ghi.
+    "Phần còn lại" = Total trừ cột đó, nên gồm cả người thuộc nhóm không hiển thị (VD Class D bị ẩn).
+  - Sig được tính 1 lần cho mỗi table item: nếu có nhiều sheet sig, `levels` được gộp, các option khác lấy theo
+    sheet sig đầu tiên (khác nhau → cảnh báo).
 - Mapping lựa chọn → sheets:
   - Count only → `[{ "sheet": "Count", "cell_content": "count",      "show_sig": false, "enabled": true }]`
   - Pct only   → `[{ "sheet": "Pct",   "cell_content": "percentage", "show_sig": false, "enabled": true, "decimal": 0 }]`

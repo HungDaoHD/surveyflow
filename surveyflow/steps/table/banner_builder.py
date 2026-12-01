@@ -171,6 +171,7 @@ class BannerColumn:
     matrix_row_code:  str | None       = None  # single row → paired mode
     matrix_row_codes: list[str] | None = None  # multiple rows → stacked paired mode
     from_total:       bool             = False  # True if derived from the Total base column
+    is_group_total:   bool             = False  # leaf "Total" added by show_total (sig_total option)
 
     def to_dict(self) -> dict:
         """Serialisable representation for JSON/preview API.
@@ -313,6 +314,7 @@ def build_banner(
             parent_mask: pd.Series,
             remaining:   list[dict],
             path:        list[str],
+            leaf_total:  bool = False,
         ) -> None:
             if not remaining:
                 result.append(BannerColumn(
@@ -322,6 +324,7 @@ def build_banner(
                     mask           = parent_mask,
                     is_total       = False,
                     level_labels   = path[:-1] if path else [],
+                    is_group_total = leaf_total,
                 ))
                 counter[0] += 1
                 return
@@ -341,7 +344,7 @@ def build_banner(
             show_t = lv.get("show_total", False)
 
             if show_t and lgrps:
-                _recurse(parent_mask, rest, path + ["Total"])
+                _recurse(parent_mask, rest, path + ["Total"], leaf_total=True)
 
             if not lgrps:
                 _recurse(parent_mask, rest, path + [lv.get("label") or lq])
@@ -353,7 +356,7 @@ def build_banner(
         all_rows = pd.Series(True, index=df.index)
 
         if show_total1 and lv1_groups:
-            _recurse(_answered_mask(lv1_q), levels, ["Total"])
+            _recurse(_answered_mask(lv1_q), levels, ["Total"], leaf_total=True)
 
         if not lv1_groups:
             _recurse(all_rows, levels, [])

@@ -114,8 +114,12 @@ def _base_and_kind(col: str) -> tuple[str, "int | None", str]:
 
 def read_question_sheet(ws) -> dict[str, dict]:
     """openpyxl worksheet (the "Question" sheet) -> {name: item dict}."""
+    return read_question_rows(list(ws.iter_rows(values_only=True)))
+
+
+def read_question_rows(rows: list) -> dict[str, dict]:
+    """Rows of the "Question" table (header row first) -> {name: item dict}."""
     items: dict[str, dict] = {}
-    rows = list(ws.iter_rows(values_only=True))
     for r in rows[1:]:
         if not r or not r[0]:
             continue
@@ -135,6 +139,11 @@ def dump_data_sheet_to_csv(ws, out_path: Path) -> None:
     cells) that would otherwise break the line-based header/data-row
     detection in ``export_parser.parse_export_csv`` (which splits on
     physical newlines, not real CSV row boundaries)."""
+    dump_rows_to_csv(ws.iter_rows(values_only=True), out_path)
+
+
+def dump_rows_to_csv(rows, out_path: Path) -> None:
+    """Write data rows to CSV with embedded newlines replaced by spaces."""
 
     def _clean(v: object) -> str:
         if v is None:
@@ -143,7 +152,7 @@ def dump_data_sheet_to_csv(ws, out_path: Path) -> None:
 
     with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
-        for row in ws.iter_rows(values_only=True):
+        for row in rows:
             w.writerow([_clean(v) for v in row])
 
 
@@ -381,6 +390,29 @@ def _apply_other(q: dict, other_cols: list[tuple[str, int]], warnings: list[str]
             )
 
 
+def _read_qme_zip(zip_path: Path) -> "tuple[list, list]":
+    """(question rows, data rows) from a QMe .zip export: one CSV whose name
+    contains "Question" (the Question table) and one data CSV (same layout as
+    the "Data" sheet)."""
+    import io
+    import zipfile
+
+    q_rows: list = []
+    data_rows: list = []
+    with zipfile.ZipFile(zip_path) as z:
+        csvs = [n for n in z.namelist() if n.lower().endswith(".csv") and not n.endswith("/")]
+        q_names = [n for n in csvs if "question" in n.rsplit("/", 1)[-1].lower()]
+        d_names = [n for n in csvs if n not in q_names]
+        if len(q_names) != 1 or len(d_names) != 1:
+            raise ValueError(
+                f"{zip_path}: expected one Question CSV and one data CSV, found {csvs}")
+        for name, target in ((q_names[0], q_rows), (d_names[0], data_rows)):
+            with z.open(name) as fh:
+                text = io.TextIOWrapper(fh, encoding="utf-8-sig", newline="")
+                target.extend(csv.reader(text))
+    return q_rows, data_rows
+
+
 def convert_xlsx_to_mcp(
     xlsx_path: "str | Path",
     mcp_dir: "str | Path",
@@ -395,24 +427,26 @@ def convert_xlsx_to_mcp(
     Returns ``{"definition_path", "data_export_path", "warnings": [...]}``.
     Always review ``warnings`` — they flag every skipped/assumed column.
     """
-    import openpyxl
-
     xlsx_path = Path(xlsx_path)
     mcp_dir   = Path(mcp_dir)
     mcp_dir.mkdir(parents=True, exist_ok=True)
-
-    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
-    missing_sheets = {"Question", "Data"} - set(wb.sheetnames)
-    if missing_sheets:
-        raise ValueError(
-            f"{xlsx_path}: expected sheets 'Question' and 'Data', "
-            f"missing {sorted(missing_sheets)} (found {wb.sheetnames})"
-        )
-
-    q_items = read_question_sheet(wb["Question"])
-
     data_export_path = mcp_dir / "data_export.csv"
-    dump_data_sheet_to_csv(wb["Data"], data_export_path)
+
+    if xlsx_path.suffix.lower() == ".zip":
+        q_rows, data_rows = _read_qme_zip(xlsx_path)
+        q_items = read_question_rows(q_rows)
+        dump_rows_to_csv(data_rows, data_export_path)
+    else:
+        import openpyxl
+        wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+        missing_sheets = {"Question", "Data"} - set(wb.sheetnames)
+        if missing_sheets:
+            raise ValueError(
+                f"{xlsx_path}: expected sheets 'Question' and 'Data', "
+                f"missing {sorted(missing_sheets)} (found {wb.sheetnames})"
+            )
+        q_items = read_question_sheet(wb["Question"])
+        dump_data_sheet_to_csv(wb["Data"], data_export_path)
 
     real_header = _find_real_header(data_export_path)
     definition, warnings = build_definition_from_flat_questions(

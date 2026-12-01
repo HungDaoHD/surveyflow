@@ -140,9 +140,19 @@ class Pipeline:
             context["base_output_dir"] = str(base_dir)
             context = QualityStep().run(context)
 
+        # ── Derived variables / coded FT (in memory, before table & export) ──
+        if cfg.datatable_config is not None or cfg.export_data:
+            self._apply_derived(context, data_dir)
+
+        # ── Data export (.sav + xlsx by code / by label) ──────────────────
+        if cfg.export_data:
+            from surveyflow.steps.export import export_data
+            logger.info("── Export data → %s", versioned_dir)
+            context["export_paths"] = export_data(
+                context["rawdata"], context["metadata"], versioned_dir, lang=cfg.lang)
+
         # ── Step 3: Table (optional) ───────────────────────────────────────
         if cfg.datatable_config is not None:
-            self._apply_derived(context, data_dir)
             logger.info("── Step 3: Table — compute")
             context["df"]               = context["rawdata"]
             context["datatable_config"] = self._load_datatable_config(
@@ -181,19 +191,27 @@ class Pipeline:
         cfg = self.config
         if cfg.skip_derived:
             return
-        from surveyflow.steps.derive import apply_derived, load_derived_config
+        from surveyflow.steps.derive import apply_derived, load_derived_config, load_ft_coded
         from surveyflow.steps.derive.derive import DERIVED_FILE
+
+        # coded FT (data/ft_coded.csv) → MA questions "<Q>_OE"
+        df0 = context["rawdata"]
+        df, md = load_ft_coded(df0, context["metadata"], data_dir)
+        changed = df is not df0
+
         source = cfg.derived_config
         if source is None:
             default = data_dir / DERIVED_FILE
-            if not default.exists():
-                return
-            source = str(default)
+            source = str(default) if default.exists() else None
         derived = load_derived_config(source)
-        if not derived:
+        datasets: dict = {}
+        if derived:
+            logger.info("── Derived variables: %d definition(s)", len(derived))
+            df, md = apply_derived(df, md, derived, datasets_out=datasets)
+            changed = True
+        context["datasets"] = datasets
+        if not changed:
             return
-        logger.info("── Derived variables: %d definition(s)", len(derived))
-        df, md = apply_derived(context["rawdata"], context["metadata"], derived)
         context["rawdata"] = df
         context["metadata"] = md
         if not cfg.skip_render:

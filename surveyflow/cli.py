@@ -132,7 +132,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--xlsx-input",
         default=None,
-        help="Path to a flat 'Question'+'Data' 2-sheet .xlsx (alternative "
+        help="Path to a flat 'Question'+'Data' 2-sheet .xlsx, or the QMe .zip "
+             "export holding the same two tables as CSV (alternative "
              "source format — see surveyflow.steps.ingestion.flat_xlsx_import). "
              "Converts it into definition.json + data_export.csv under "
              "--mcp-dir, then proceeds like --export-csv mode. Any warnings "
@@ -191,6 +192,13 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Generate slides.pptx chart appendix after table step "
              "(requires python-pptx: pip install python-pptx).",
+    )
+    parser.add_argument(
+        "--export-data",
+        action="store_true",
+        help="Write data.sav (needs pyreadstat: pip install surveyflow[spss]) + "
+             "data_code.xlsx + data_label.xlsx to the version folder, "
+             "including derived variables and coded FT.",
     )
     args = parser.parse_args(argv)
 
@@ -262,6 +270,7 @@ def main(argv: list[str] | None = None) -> None:
         datatable_config = datatable_config,
         run_quality      = args.run_quality,
         run_appendix     = args.appendix,
+        export_data      = args.export_data,
         lang             = args.lang,
         metadata_only    = args.metadata_only,
     )).run()
@@ -272,6 +281,8 @@ def main(argv: list[str] | None = None) -> None:
         return
     print(f"  rawdata  : {result['rawdata_path']}")
     print(f"  metadata : {result['metadata_path']}")
+    for _k, _p in (result.get("export_paths") or {}).items():
+        print(f"  export   : {_p}")
     if "quality_report_path" in result:
         rpt = result["quality_report"]
         s   = rpt.get("summary", {})

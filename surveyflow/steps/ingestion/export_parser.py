@@ -133,6 +133,53 @@ def _patch_multiplenumber_headers(header: list, sub_labels: list) -> list:
     return patched
 
 
+_REPLY_RE = re.compile(r"^\s*Reply\s*\d+", re.IGNORECASE)
+
+
+def _name_reply_probing_columns(raw_header: list, header: list,
+                                sub_row: list, kind_row: list) -> list:
+    """Give a name to the extra, header-less columns of FT questions, which
+    would otherwise be dropped:
+
+    * "Reply n - …" columns (an FT with several reply boxes) → ``<Q>_Reply_1``,
+      ``<Q>_Reply_2``… in column order;
+    * AI-probing FT: the "Initial comment" column → ``<Q>_Initial_comment``
+      (the question's own column is the final "Content"); the other probing
+      columns (questionnaire, probing turns, summary) stay unnamed/dropped.
+
+    ``<Q>`` is the nearest non-empty header to the left. Columns of
+    personal-info headers (PERSONAL_COLS) are never named, so they stay out
+    of rawdata as before.
+    """
+    out = list(header)
+    used = set(h for h in out if h)
+    owner = ""
+    counters: dict[str, int] = {}
+    n_named = 0
+    for j, h in enumerate(raw_header):
+        h = h.strip()
+        if h:
+            owner = h
+            continue
+        if not owner or out[j] or owner in PERSONAL_COLS:
+            continue
+        sub = sub_row[j].strip() if j < len(sub_row) else ""
+        kind = kind_row[j].strip() if j < len(kind_row) else ""
+        name = ""
+        if _REPLY_RE.match(sub):
+            counters[owner] = counters.get(owner, 0) + 1
+            name = f"{owner}_Reply_{counters[owner]}"
+        elif kind.lower() == "initial comment":
+            name = f"{owner}_Initial_comment"
+        if name and name not in used:
+            out[j] = name
+            used.add(name)
+            n_named += 1
+    if n_named:
+        logger.info("parse_export_csv: kept %d FT reply / AI-probing column(s)", n_named)
+    return out
+
+
 # ── Step 1: parse raw export CSV ─────────────────────────────────────────────
 
 def _find_header_idx(lines: list) -> int:
@@ -223,6 +270,13 @@ def parse_export_csv(data_export: pathlib.Path) -> "pd.DataFrame":
 
     header         = _patch_multiplenumber_headers(raw_header, sub_labels)
     FIRST_DATA_IDX = _find_first_data_idx(lines, raw_header, HEADER_IDX)
+
+    # Annotation rows between header and data: [sub-label row, kind row]
+    # (e.g. "Reply 1 - …" / "Content", "Images", "Initial comment").
+    annot = [next(_csv.reader(_io.StringIO(l)), []) for l in lines[HEADER_IDX + 1:FIRST_DATA_IDX]
+             if l.strip()]
+    if len(annot) >= 2:
+        header = _name_reply_probing_columns(raw_header, header, annot[0], annot[1])
 
     logger.debug(
         "parse_export_csv: header=%d  first_data=%d  cols=%d",

@@ -788,7 +788,10 @@ class TableStep(Step):
         else:
             selected = [(i, cfg) for i, cfg in enumerate(all_configs) if _is_datatable(cfg)]
 
-        col_map, q_pos_to_meta = _build_lookup_maps(metadata)
+        base_df, base_metadata = df, metadata
+        base_lookup = _build_lookup_maps(metadata)
+        datasets: dict = context.get("datasets") or {}
+        ds_lookup: dict = {}
 
         computed: list[dict] = []   # raw objects → consumed by render_xlsx
         results:  list[dict] = []   # serialised  → consumed by API / preview
@@ -796,6 +799,23 @@ class TableStep(Step):
         for cfg_idx, (orig_idx, cfg) in enumerate(selected, 1):
             sub_title = cfg.get("sub_title", "")
             tag       = f"[{cfg_idx}/{len(selected)}] {sub_title or 'config'}"
+
+            # "dataset": run this table item on a stacked dataset built by
+            # derived.json ("op": "stack") instead of the respondent-level data.
+            ds_name = cfg.get("dataset")
+            if ds_name:
+                if ds_name not in datasets:
+                    raise ValueError(
+                        f"{tag}: dataset '{ds_name}' not found — define it in "
+                        f"data/derived.json with \"op\": \"stack\" (available: {sorted(datasets)})")
+                df, metadata = datasets[ds_name]
+                if ds_name not in ds_lookup:
+                    ds_lookup[ds_name] = _build_lookup_maps(metadata)
+                col_map, q_pos_to_meta = ds_lookup[ds_name]
+                logger.info("%s — dataset '%s' (%d rows)", tag, ds_name, len(df))
+            else:
+                df, metadata = base_df, base_metadata
+                col_map, q_pos_to_meta = base_lookup
 
             # Table-level filter — restricts THIS table's entire respondent
             # population (every banner column, including a bare Total, AND

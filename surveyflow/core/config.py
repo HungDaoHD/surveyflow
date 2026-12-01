@@ -55,4 +55,5 @@ class PipelineConfig:
     # Derived variables applied in memory before the table step.
     # None → use {data_dir}/derived.json when it exists; path or list → that config.
     derived_config:   Optional[str | list] = None
-    skip_derived:     bool                 = False  # True → ignore derived.json
+    skip_derived:     bool                 = False  # True → ignore derived.json and ft_coded.csv
+    export_data:      bool                 = False  # True → write data.sav + data_code.xlsx + data_label.xlsx to vX/

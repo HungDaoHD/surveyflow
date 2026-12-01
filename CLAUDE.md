@@ -107,7 +107,9 @@ read_survey_data_file(job_id, file="data", offset=500,  limit=500)
 Một số survey không có sẵn `definition.json` (MCP) mà chỉ có 1 file `.xlsx` gồm đúng 2
 sheet **"Question"** (danh sách câu hỏi dạng phẳng — mỗi dòng là 1 câu hoặc 1 sub-item:
 choice/matrix row/rank-pool item) và **"Data"** (khớp định dạng `data_export.csv` chuẩn
-QMe — dòng header có ô đầu là `"Approve"`). Khi user đính kèm file dạng này, dùng thẳng
+QMe — dòng header có ô đầu là `"Approve"`). File **`.zip` export của QMe** (1 CSV tên chứa
+"Question" + 1 CSV data, cùng layout 2 sheet trên) cũng dùng được y hệt — truyền thẳng file .zip
+vào `--xlsx-input`. Khi user đính kèm file dạng này, dùng thẳng
 `--xlsx-input` — surveyflow tự convert sang `definition.json` + `data_export.csv` rồi chạy
 ingestion bình thường, **không cần Claude tự viết converter riêng nữa**:
 
@@ -464,13 +466,55 @@ label/tiêu đề), `base` (filter tuỳ chọn — ngoài base = trống), `sca
 | `count_ma` | NUM | Số code đã chọn của 1 câu MA (`codes` để chỉ đếm một số code); người không được hỏi → trống |
 | `combine` | MA | Hợp (OR) các câu SA/MA trong `sources` theo code; label lấy từ câu đầu có code đó; `choices: [{code, label}]` để chọn code / đổi label |
 | `ranking_score` | multiplenumber | Điểm từng item theo vị trí xếp hạng; mặc định rank1 = N, …, rankN = 1. Trong bảng: `percent` = % xếp hạng item, `mean` = điểm trung bình trên người có xếp hạng |
+| `rim_weight` | NUM (trọng số) | Raking theo target, xem bên dưới |
+| `stack` | dataset riêng | 1 dòng / respondent × item, dùng bằng `"dataset"` trên table item, xem bên dưới |
 
 Filter (ở derived.json lẫn datatable.json) hỗ trợ thêm: `{"question": "S6", "range": [18, 24]}` (số,
 gồm 2 đầu, `null` = không giới hạn) và `{"not": <filter>}`. Định nghĩa sai (câu không tồn tại, tên trùng,
 biểu thức lạ...) → pipeline báo lỗi và dừng.
 
 Sau khi tạo biến mới SA có thang đo → vẫn áp Step 3b/3c (ghi `scale_class` ngay trong derived.json).
-Chưa có: rim weighting (tạo trọng số), stack/unstack data nhiều sản phẩm.
+#### `rim_weight` — tạo trọng số theo target (raking)
+
+```json
+{ "name": "w_rim", "op": "rim_weight",
+  "targets": [
+    { "question": "S1",      "targets": { "1": 48, "2": 52 } },
+    { "question": "AGE_GRP", "targets": { "1": 30, "2": 40, "3": 30 } }
+  ],
+  "cap": [0.3, 3], "max_iter": 100, "tolerance": 0.0001 }
+```
+- Target theo % hoặc tỉ lệ (tự chuẩn hoá từng biến). Mọi code có respondent phải có target > 0 (thiếu
+  → báo lỗi; muốn bỏ nhóm nào thì loại khỏi `base`). Biến target có thể là biến phái sinh định nghĩa trước.
+- Kết quả: cột số `w_rim`, trung bình = 1 trên base (ngoài base = trống). Dùng trong bảng bằng
+  `"weight": "w_rim"` cấp table (xem "Trọng số") — không cần `weights.csv`.
+- `cap: [lo, hi]` (lo ≤ 1 ≤ hi) chặn trọng số; cap quá chặt → không đạt target, log cảnh báo
+  "did not converge". Log in số vòng, min/max, efficiency — báo lại cho user. Thông tin này cũng ghi ở
+  `weight_info` của biến trong metadata (bộ nhớ).
+
+#### `stack` — data nhiều sản phẩm (product test, đánh giá nhiều brand)
+
+```json
+{ "name": "PT", "op": "stack",
+  "id": { "name": "PRODUCT", "title": "Sản phẩm" },
+  "items": [ { "code": 1, "label": "Mẫu A" }, { "code": 2, "label": "Mẫu B" } ],
+  "variables": [
+    { "name": "LIKING", "sources": ["Q5_A", "Q5_B"], "title": "Mức độ thích" },
+    { "name": "ATTR",   "sources": ["Q6_A", "Q6_B"] }
+  ],
+  "keep": ["S1", "AGE_GRP"] }
+```
+- Tạo **dataset riêng** tên `PT`: mỗi dòng = 1 respondent × 1 item, cột `PRODUCT` (SA, code item) +
+  biến gộp (`LIKING` lấy `Q5_A` ở dòng mẫu A, `Q5_B` ở dòng mẫu B) + câu trong `keep` (giữ nguyên).
+  Data chính không đổi.
+- `sources`: 1 câu cho mỗi item, đúng thứ tự `items`, cùng answer_type và cùng cấu trúc cột (metadata
+  lấy theo câu đầu). Dòng mà mọi biến gộp đều trống bị bỏ (respondent không test mẫu đó); hoặc đặt
+  `"filter"` trên từng item.
+- Chạy bảng trên dataset: thêm `"dataset": "PT"` vào table item. Banner/stub/filter/weight dùng câu của
+  dataset (`PRODUCT`, `LIKING`, câu trong `keep`...). Table khác vẫn chạy data chính.
+- ⚠️ Sig giữa các cột `PRODUCT` coi các dòng là độc lập, dù cùng 1 respondent xuất hiện ở nhiều mẫu
+  (giống dpkits) — kết quả sig chỉ mang tính tham khảo.
+- Biến phái sinh định nghĩa **sau** `stack` chỉ thêm vào data chính, không vào dataset.
 
 ### Step 4 — Create datatable.json
 
@@ -521,6 +565,13 @@ python run_pipeline.py \
   --output-dir output/SURVEY_NAME \
   --version    v1
 ```
+
+**Xuất data** (khi user cần data SPSS / Excel): thêm `--export-data` → `vX/data.sav` (variable + value
+labels; cần `pip install surveyflow[spss]`, thiếu pyreadstat thì bỏ qua .sav kèm cảnh báo),
+`vX/data_code.xlsx` (code) và `vX/data_label.xlsx` (label), mỗi file có thêm sheet "Variables". Gồm cả
+biến phái sinh và câu `_OE`. Tên biến SPSS không hợp lệ được đổi (VD `Task duration` → `Task_duration`),
+bảng đối chiếu ở sheet "Variables". ⚠️ File data chứa dữ liệu respondent — không gửi ra ngoài nếu user
+không yêu cầu.
 
 **Force re-ingestion** (after fetching new data from QMe):
 ```bash
@@ -671,8 +722,37 @@ R002,    0,     1,     0,     0,      0,      0,      1,       0
 R003,    0,     0,     0,     0,      1,      0,      0,       1
 ```
 
-> **Sau khi xong:** Hỏi user có muốn thêm các cột FT coded vào datatable không.
+> **`resp_id` phải là `task_id` của rawdata.csv** — pipeline ghép theo cột này.
+>
+> **Dùng trong bảng:** mỗi lần chạy bảng, pipeline tự nạp `ft_coded.csv` thành câu MA **`{Q_label}_OE`**
+> (cột `{Q}_OE_{code}`, label lấy từ `ft_codelist_{Q}.json`; người không có trong file = không được
+> hỏi). Thêm `{ "question": "Q5_OE", "stats": ["base", "percent"] }` vào stub/banner như câu MA thường;
+> nets trong codelist → dùng group `"codes"` trong `choices`.
+>
+> **Sau khi xong:** Hỏi user có muốn thêm câu `{Q}_OE` vào datatable không.
 > Nếu có → đợi user yêu cầu cụ thể (Workflow B).
+
+### Codeframe do coder làm tay
+
+Khi user đưa file codeframe .xlsx của coder (sheet `<Q>-CODE` có `RESPONDENTID`/`COLUMN NAME`/
+`VERBATIM`/`CODING` — code cách nhau bằng `\` — và sheet codelist `<Q>` có `CODE`/`LABEL VNI`/
+`RECODE`, dòng không có CODE = tên net), **không** tự classify lại — import thẳng:
+
+```bash
+surveyflow-codeframe "codeframe.xlsx" --data-dir output/SURVEY_NAME/data
+```
+→ ghi `ft_codelist_<Q>.json` (codes + nets) và gộp vào `ft_coded.csv` (thay cột của các câu được import,
+giữ câu khác). Respondent có dòng nhưng CODING trống → code 99 "No answer". Code dùng mà không có trong
+codelist → vẫn nhận, label "Code N", có cảnh báo — báo user. `RESPONDENTID` phải là task_id.
+
+### Cột Reply / AI probing của câu FT
+
+Ingestion giữ các cột phụ của câu FT (trước đây bị bỏ): ô nhập "Reply n - …" → `{Q}_Reply_1`,
+`{Q}_Reply_2`… (theo thứ tự cột); FT có AI probing → câu trả lời cuối là `{Q}` (Content), câu trả lời
+đầu tiên là `{Q}_Initial_comment`; các cột probing khác (câu hỏi probe, summary) vẫn bỏ. Cột phụ của
+thông tin cá nhân (PERSONAL_COLS, câu user-name/user-phone) không giữ. Chỉ áp dụng khi ingest lại
+(`--force-ingestion`). ⚠️ Câu FT hỏi thông tin liên hệ/doanh nghiệp (tên, địa chỉ, MST...) giờ cũng giữ
+cột Reply — không đưa các cột đó vào output gửi khách.
 
 ---
 
@@ -1196,7 +1276,8 @@ Câu `answer_type: "ranking"` (PVV xếp hạng N items) **mặc định luôn t
   Welch t-test với df Satterthwaite. `min_base` xét trên **số người thật**. Kết quả không phụ thuộc thang
   trọng số (nhân mọi weight với cùng 1 số → sig không đổi). Dòng chú thích sheet ghi "Weighted by: …".
 - Không có `"weight"` → bảng không trọng số, giống hệt trước (1 dòng "Base").
-- Chưa có công cụ **tạo** trọng số (rim weighting) — `weights.csv` phải được tạo sẵn.
+- Tạo trọng số theo target: `rim_weight` trong `data/derived.json` (xem "Biến phái sinh") — cột đó
+  dùng thẳng được trong `"weight"`. Trọng số có sẵn từ ngoài → `weights.csv`.
 
 ---
 
@@ -1465,6 +1546,7 @@ output/SURVEY_NAME/
 │   └── datatable.json
 ├── v1/                       ← datatable.xlsx + chart_data.json + slides.pptx
 │   ├── datatable.xlsx
+│   ├── data.sav / data_code.xlsx / data_label.xlsx  ← chỉ khi chạy --export-data
 │   ├── chart_data.json       ← auto-generated by table step (feeds the appendix)
 │   └── slides.pptx           ← PPTX chart appendix (Workflow D)
 ├── v2/                       ← after user requests changes
@@ -1502,11 +1584,15 @@ output/SURVEY_NAME/
 | "ẩn brand X khỏi bảng horizontal" | Xoá row_code đó ra khỏi `matrix_rows` (hoặc không liệt kê nó) |
 | "compare demographics within each brand" | Thêm `"sig_direction": "columns"` vào table item |
 | "refresh data / lấy data mới" | Re-fetch (prepare→poll→read) → overwrite `mcp/data_export.csv` → re-run với `--export-csv` + `--force-ingestion` |
-| Đính kèm file `.xlsx` có 2 sheet "Question"+"Data" | Dùng `--xlsx-input` (xem Step 2b) — surveyflow tự convert sang definition.json + data_export.csv, không cần tự viết converter |
+| Đính kèm file `.xlsx` có 2 sheet "Question"+"Data" (hoặc file `.zip` export QMe) | Dùng `--xlsx-input` (xem Step 2b) — surveyflow tự convert sang definition.json + data_export.csv, không cần tự viết converter |
 | "code câu FT / open-ended" | Workflow C: identify FT → tạo codelist → classify → ghi `ft_coded.csv` |
 | "tạo codelist cho Q5" | Workflow C Step 2: sample responses Q5 → đề xuất codelist → user confirm → save `ft_codelist_Q5.json` |
 | "user cung cấp codelist" | Workflow C Step 2: dùng codelist của user, không tự generate |
-| "thêm FT coded vào datatable" | Workflow B: thêm `{Q_label}_c{code}` columns vào stub (treat như MA question) |
+| "thêm FT coded vào datatable" | Workflow B: thêm câu MA `{Q_label}_OE` (tự nạp từ `ft_coded.csv`) vào stub/banner |
+| "import codeframe của coder" | `surveyflow-codeframe <file.xlsx> --data-dir output/SURVEY_NAME/data` (xem "Codeframe do coder làm tay") |
+| "tạo trọng số / rim weighting theo giới tính, tuổi" | Thêm `rim_weight` vào `data/derived.json` + `"weight": "<name>"` vào table item |
+| "product test / stack data nhiều mẫu" | Thêm `stack` vào `data/derived.json` + `"dataset": "<name>"` vào table item |
+| "xuất data SPSS / .sav / data theo label" | Chạy pipeline thêm `--export-data` → `vX/data.sav`, `data_code.xlsx`, `data_label.xlsx` |
 | "tạo appendix PPTX / chạy slides" | Workflow D: `--list-groups` để xem MỌI table + trạng thái `is_appendix` hiện tại; nếu chưa table nào đánh dấu → **hỏi user chạy bảng nào + option "All"** (xem "Hỏi user muốn chạy bảng nào") rồi ghi `is_appendix` trước khi chạy; format tự dùng `"default"` (không cần hỏi); nếu table chưa có `appendix_logo` thì hỏi user chọn logo Acecook/khách khác/không dùng trước (xem "Chọn logo khách hàng") |
 | "tạo appendix riêng theo từng brand/nhãn hàng" | Tạo nhiều table item trong `datatable.json`, mỗi item có `"is_appendix": true` + `sub_title` tự do (VD "Hảo Hảo", "Omachi") — appendix tự gộp thành 1 file, mỗi brand 1 group + 1 PowerPoint Section. Nếu cần lọc respondent theo brand cho cả table → dùng field **`"filter"`** cấp table (xem "Filter cấp table") thay vì lọc từng banner column |
 | "đổi bảng nào chạy appendix" | Hỏi lại (xem "Hỏi user muốn chạy bảng nào") → sửa `is_appendix` của các table liên quan (thêm/xoá `true`) trong `datatable.json` |

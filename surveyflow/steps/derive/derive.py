@@ -36,7 +36,7 @@ from surveyflow.steps.table.banner_builder import _ma_col_map, eval_filter
 logger = logging.getLogger(__name__)
 
 DERIVED_FILE = "derived.json"
-OPS = ("recode", "compute", "count_ma", "combine", "ranking_score")
+OPS = ("recode", "compute", "count_ma", "combine", "ranking_score", "rim_weight", "stack")
 _NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _REF_RE = re.compile(r"\[([^\[\]]+)\]")
 
@@ -320,16 +320,298 @@ def _op_ranking_score(d: dict, ctx: _Ctx, where: str):
                   "rawdata_columns": list(cols)}
 
 
+def _op_rim_weight(d: dict, ctx: _Ctx, where: str):
+    """Rim weighting (raking / iterative proportional fitting).
+
+    ``targets``: [{"question": Q, "targets": {code: share}}] — shares in % or
+    proportions (each dimension is normalised to sum 1). Respondents inside
+    ``base`` get a weight (mean 1 over the base); a respondent with no answer
+    on a dimension is simply not adjusted on it. ``cap: [lo, hi]`` trims the
+    weights (relative to mean 1) after every iteration."""
+    dims = d.get("targets") or []
+    if not dims:
+        raise DerivedConfigError(f"{where}: rim_weight needs 'targets'")
+    base = ctx.mask(d.get("base"))
+    if not base.any():
+        raise DerivedConfigError(f"{where}: base is empty")
+    max_iter = int(d.get("max_iter", 100))
+    tol = float(d.get("tolerance", 1e-4))
+    cap = d.get("cap")
+    lo_cap, hi_cap = (float(cap[0]), float(cap[1])) if cap else (None, None)
+    if cap and not (0 <= lo_cap <= 1 <= hi_cap):
+        raise DerivedConfigError(f"{where}: cap must be [lo, hi] with lo ≤ 1 ≤ hi")
+
+    prepared = []
+    for k, dim in enumerate(dims, 1):
+        q = dim.get("question") or ""
+        tg = dim.get("targets") or {}
+        x = ctx.numeric(q, f"{where} targets #{k}")[base]
+        shares = {float(c): float(v) for c, v in tg.items()}
+        tot = sum(shares.values())
+        if tot <= 0 or any(v < 0 for v in shares.values()):
+            raise DerivedConfigError(f"{where}: targets of '{q}' must be ≥ 0 and not all 0")
+        shares = {c: v / tot for c, v in shares.items()}
+        present = set(x.dropna().unique())
+        extra = sorted(present - set(shares))
+        if extra:
+            raise DerivedConfigError(
+                f"{where}: '{q}' has code(s) {[int(c) if c.is_integer() else c for c in extra]} "
+                f"in the data but no target — add them (target 0 is not allowed for "
+                f"existing respondents) or exclude them with 'base'")
+        empty = [c for c, v in shares.items() if v > 0 and c not in present]
+        if empty:
+            raise DerivedConfigError(
+                f"{where}: '{q}' target code(s) {empty} have no respondent in the base")
+        zero = [c for c, v in shares.items() if v == 0 and c in present]
+        if zero:
+            raise DerivedConfigError(f"{where}: '{q}' code(s) {zero} have respondents but target 0")
+        prepared.append((q, x, shares))
+
+    w = pd.Series(1.0, index=base[base].index)
+    n = len(w)
+    converged = False
+    for it in range(1, max_iter + 1):
+        for q, x, shares in prepared:
+            ok = x.notna()
+            tot = w[ok].sum()
+            sums = w[ok].groupby(x[ok]).sum()
+            factor = pd.Series({c: shares[c] * tot / sums[c] for c in sums.index})
+            w[ok] = w[ok] * x[ok].map(factor)
+        if lo_cap is not None:
+            w = w * (n / w.sum())
+            w = w.clip(lo_cap, hi_cap)
+        gap = 0.0
+        for q, x, shares in prepared:
+            ok = x.notna()
+            got = w[ok].groupby(x[ok]).sum() / w[ok].sum()
+            gap = max(gap, max(abs(got.get(c, 0.0) - s) for c, s in shares.items()))
+        if gap < tol:
+            converged = True
+            break
+    w = w * (n / w.sum())
+    if lo_cap is not None:                     # keep the cap AND mean 1
+        for _ in range(100):
+            w = w.clip(lo_cap, hi_cap)
+            w = w * (n / w.sum())
+            if w.max() <= hi_cap + 1e-9 and w.min() >= lo_cap - 1e-9:
+                break
+    if not converged:
+        logger.warning("%s: rim weighting did not converge in %d iterations (max gap %.4f)%s",
+                       where, max_iter, gap, " — cap may be too tight" if cap else "")
+    eff = float(w.sum() ** 2 / (n * (w ** 2).sum()))
+    logger.info("%s: rim weights n=%d, %d iteration(s), min %.3f / max %.3f, "
+                "efficiency %.1f%%", where, n, it, w.min(), w.max(), eff * 100)
+    out = pd.Series(np.nan, index=ctx.df.index)
+    out[w.index] = w
+    return {d["name"]: out}, {"answer_type": "NUM", "choices_i18n": {},
+                              "rawdata_columns": [d["name"]],
+                              "weight_info": {"iterations": it, "converged": converged,
+                                              "efficiency": round(eff, 4),
+                                              "min": round(float(w.min()), 4),
+                                              "max": round(float(w.max()), 4)}}
+
+
 _OP_FN = {"recode": _op_recode, "compute": _op_compute, "count_ma": _op_count_ma,
-          "combine": _op_combine, "ranking_score": _op_ranking_score}
+          "combine": _op_combine, "ranking_score": _op_ranking_score,
+          "rim_weight": _op_rim_weight}
+
+
+# ── stack: one row per respondent × item (product test, multi-brand) ──────────
+
+def _rename_prefix(obj, old: str, new: str):
+    """Replace a leading ``old`` by ``new`` in column names / labels / keys
+    (recursively in lists and dicts), e.g. Q5_A_1 → LIKING_1."""
+    if isinstance(obj, str):
+        return new + obj[len(old):] if obj == old or obj.startswith(old + "_") else obj
+    if isinstance(obj, list):
+        return [_rename_prefix(v, old, new) for v in obj]
+    if isinstance(obj, dict):
+        return {_rename_prefix(k, old, new): _rename_prefix(v, old, new) for k, v in obj.items()}
+    return obj
+
+
+def _question_cols(m: dict) -> list[str]:
+    cols = list(m.get("rawdata_columns") or [])
+    cols += [c for c in (m.get("rawdata_other_columns") or []) if c not in cols]
+    return cols
+
+
+def _build_stack(d: dict, ctx: _Ctx, where: str) -> "tuple[pd.DataFrame, dict]":
+    id_cfg = d.get("id") or {}
+    id_name = str(id_cfg.get("name") or "STACK_ID")
+    items = d.get("items") or []
+    variables = d.get("variables") or []
+    if len(items) < 1 or not variables:
+        raise DerivedConfigError(f"{where}: stack needs 'items' and 'variables'")
+    for v in variables:
+        if len(v.get("sources") or []) != len(items):
+            raise DerivedConfigError(
+                f"{where}: variable '{v.get('name')}' needs one source per item "
+                f"({len(items)}), got {len(v.get('sources') or [])}")
+        if not _NAME_RE.match(str(v.get("name", ""))):
+            raise DerivedConfigError(f"{where}: invalid variable name {v.get('name')!r}")
+
+    sys_cols = [c for c in ("task_id", "profile_status", "date_time") if c in ctx.df.columns]
+    keep_cols: list[str] = []
+    keep_meta: dict = {}
+    for q in d.get("keep") or []:
+        m = ctx.meta(q, f"{where} keep")
+        keep_cols += [c for c in _question_cols(m) if c in ctx.df.columns and c not in keep_cols]
+        keep_meta[q] = m
+
+    var_meta: dict = {}
+    for v in variables:
+        first = ctx.meta(v["sources"][0], where)
+        suffixes = None
+        for s in v["sources"]:
+            m = ctx.meta(s, where)
+            if m.get("answer_type") != first.get("answer_type"):
+                raise DerivedConfigError(
+                    f"{where}: '{v['name']}' sources mix answer types "
+                    f"({first.get('answer_type')} vs {m.get('answer_type')} in '{s}')")
+            sfx = sorted(c[len(s):] for c in m.get("rawdata_columns") or [])
+            if suffixes is None:
+                suffixes = sfx
+            elif sfx != suffixes:
+                raise DerivedConfigError(
+                    f"{where}: '{v['name']}' sources do not have the same columns "
+                    f"('{v['sources'][0]}' vs '{s}')")
+        vm = _rename_prefix(json.loads(json.dumps(first)), v["sources"][0], v["name"])
+        vm["label"] = v["name"]
+        if v.get("title"):
+            vm["question_i18n"] = _i18n(v["title"])
+            vm["title_i18n"] = _i18n(v["title"])
+        var_meta[v["name"]] = vm
+
+    frames = []
+    for k, it in enumerate(items):
+        part = ctx.df[sys_cols + keep_cols].copy()
+        part.insert(0, id_name, float(it["code"]))
+        filled = pd.Series(False, index=ctx.df.index)
+        for v in variables:
+            src = v["sources"][k]
+            m = ctx.meta(src, where)
+            for c in _question_cols(m):
+                if c in ctx.df.columns:
+                    part[_rename_prefix(c, src, v["name"])] = ctx.df[c].values
+                    s = ctx.df[c]
+                    if s.dtype == object:
+                        s = s.where(s.astype(str).str.strip() != "")
+                    filled |= s.notna()
+        flt = it.get("filter")
+        rows = ctx.mask(flt) if flt else filled
+        frames.append(part[rows.values])
+    stacked = pd.concat(frames, ignore_index=True)
+
+    md = {k: v for k, v in ctx.metadata.items() if k != "questions"}
+    qs: dict = {}
+    qs[f"stack_{id_name}"] = {
+        "label": id_name, "answer_type": "SA", "position": 0,
+        "question_i18n": _i18n(id_cfg.get("title") or id_name),
+        "title_i18n": _i18n(id_cfg.get("title")) if id_cfg.get("title") else None,
+        "choices_i18n": {str(it["code"]): _i18n(it.get("label", it["code"])) for it in items},
+        "rawdata_columns": [id_name],
+    }
+    for q, m in keep_meta.items():
+        qs[f"keep_{q}"] = m
+    for i, (name, vm) in enumerate(var_meta.items(), 1):
+        vm = dict(vm)
+        vm["position"] = 10_000 + i
+        qs[f"stack_{name}"] = vm
+    md["questions"] = qs
+    md["stack"] = {"name": d["name"], "id": id_name, "n_items": len(items)}
+    logger.info("%s: stacked dataset '%s' — %d rows (%d respondents × %d items, empty dropped)",
+                where, d["name"], len(stacked), len(ctx.df), len(items))
+    return stacked, md
+
+
+# ── ft_coded.csv (Workflow C / coder codeframe) → MA questions "<Q>_OE" ─────────
+
+FT_CODED_FILE = "ft_coded.csv"
+_FT_COL_RE = re.compile(r"^(.+)_c(\d+)$")
+
+
+def load_ft_coded(df: pd.DataFrame, metadata: dict, data_dir: "str | Path") \
+        -> "tuple[pd.DataFrame, dict]":
+    """Add every coded FT question of ``data_dir/ft_coded.csv`` as an MA
+    question labelled ``<Q>_OE`` (columns ``<Q>_OE_<code>``), labels from
+    ``ft_codelist_<Q>.json``. Respondents not in the file stay empty (not
+    asked). Returns inputs unchanged when the file does not exist."""
+    data_dir = Path(data_dir)
+    path = data_dir / FT_CODED_FILE
+    if not path.exists():
+        return df, metadata
+    coded = pd.read_csv(path, dtype={"resp_id": str}, encoding="utf-8-sig")
+    if "resp_id" not in coded.columns:
+        raise DerivedConfigError(f"{path}: missing 'resp_id' column")
+    if "task_id" not in df.columns:
+        raise DerivedConfigError(f"{path}: rawdata has no task_id to match resp_id")
+    coded = coded.drop_duplicates("resp_id", keep="last").set_index("resp_id")
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for c in coded.columns:
+        m = _FT_COL_RE.match(c)
+        if m:
+            groups.setdefault(m.group(1), []).append((m.group(2), c))
+    if not groups:
+        return df, metadata
+
+    md = json.loads(json.dumps(metadata))
+    md.setdefault("questions", {})
+    labels = {q.get("label") for q in md["questions"].values()}
+    positions = [q.get("position") for q in md["questions"].values()
+                 if isinstance(q.get("position"), (int, float))]
+    pos = int(max(positions, default=0)) + 500
+    ids = df["task_id"].astype(str)
+    matched = ids.isin(coded.index)
+    if not matched.any():
+        logger.warning("%s: no resp_id matches rawdata task_id — coded FT not added", path)
+        return df, metadata
+    new_cols: dict = {}
+    for q, members in groups.items():
+        name = f"{q}_OE"
+        if name in labels:
+            raise DerivedConfigError(f"{path}: '{name}' already exists in metadata")
+        members.sort(key=lambda t: int(t[0]))
+        cl_path = data_dir / f"ft_codelist_{q}.json"
+        cl = {}
+        title = None
+        if cl_path.exists():
+            cj = json.loads(cl_path.read_text(encoding="utf-8"))
+            cl = {str(e["code"]): e.get("label", e["code"]) for e in cj.get("codes", [])}
+            title = cj.get("label")
+        src_meta = next((m for m in md["questions"].values() if m.get("label") == q), {})
+        qi = _i18n(title) if title else dict(src_meta.get("question_i18n") or {"vi": q, "en": q})
+        cols = []
+        for code, c in members:
+            col = f"{name}_{code}"
+            v = ids.map(pd.to_numeric(coded[c], errors="coerce"))
+            new_cols[col] = v.where(matched)
+            cols.append(col)
+        md["questions"][f"ft_{name}"] = {
+            "label": name, "answer_type": "MA", "position": pos,
+            "question_i18n": qi, "title_i18n": src_meta.get("title_i18n"),
+            "choices_i18n": {code: _i18n(cl.get(code, f"Code {code}")) for code, _ in members},
+            "rawdata_columns": cols, "derived": {"op": "ft_coded"},
+        }
+        pos += 1
+    clash = [c for c in new_cols if c in df.columns]
+    if clash:
+        raise DerivedConfigError(f"{path}: column(s) {clash[:5]} already exist in rawdata")
+    logger.info("ft_coded.csv: %d coded FT question(s) added as <Q>_OE (%d/%d respondents matched)",
+                len(groups), int(matched.sum()), len(df))
+    return pd.concat([df, pd.DataFrame(new_cols, index=df.index)], axis=1), md
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
-def apply_derived(df: pd.DataFrame, metadata: dict, config: list[dict]) \
-        -> "tuple[pd.DataFrame, dict]":
+def apply_derived(df: pd.DataFrame, metadata: dict, config: list[dict],
+                  datasets_out: "dict | None" = None) -> "tuple[pd.DataFrame, dict]":
     """Return (df + derived columns, metadata + derived questions). Inputs are
-    not modified. Raises DerivedConfigError on any invalid definition."""
+    not modified. Raises DerivedConfigError on any invalid definition.
+
+    ``stack`` definitions do not change the main data: each builds a separate
+    dataset ``(df, metadata)`` stored in *datasets_out* under its name (a
+    table item selects it with ``"dataset": "<name>"``)."""
     if not config:
         return df, metadata
     md = json.loads(json.dumps(metadata))           # deep copy
@@ -348,6 +630,13 @@ def apply_derived(df: pd.DataFrame, metadata: dict, config: list[dict]) \
         op = d.get("op")
         if op not in OPS:
             raise DerivedConfigError(f"{where}: 'op' must be one of {list(OPS)}, got {op!r}")
+        if op == "stack":
+            if datasets_out is not None and name in datasets_out:
+                raise DerivedConfigError(f"{where}: dataset '{name}' defined twice")
+            sdf, smd = _build_stack(d, ctx, where)
+            if datasets_out is not None:
+                datasets_out[name] = (sdf, smd)
+            continue
         if name in ctx.q_meta or name in ctx.df.columns:
             raise DerivedConfigError(f"{where}: '{name}' already exists in rawdata/metadata")
 
@@ -370,6 +659,8 @@ def apply_derived(df: pd.DataFrame, metadata: dict, config: list[dict]) \
         }
         if d.get("scale_class"):
             entry["scale_class"] = d["scale_class"]
+        if qmeta.get("weight_info"):
+            entry["weight_info"] = qmeta["weight_info"]
         md["questions"][f"derived_{name}"] = entry
         next_pos += 1
         ctx.refresh()

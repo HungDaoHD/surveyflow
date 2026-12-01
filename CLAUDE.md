@@ -22,6 +22,7 @@ Before executing **any** of the following actions, summarize what Claude is abou
 |---|---|
 | Run pipeline | "Tôi sẽ chạy pipeline vX với config hiện tại. Bạn xác nhận chạy không?" |
 | Modify `datatable.json` | "Tôi sẽ sửa datatable.json: [mô tả thay đổi]. Bạn xác nhận không?" |
+| Modify `derived.json` | "Tôi sẽ thêm biến [tên] ([op]) vào derived.json: [mô tả]. Bạn xác nhận không?" |
 | Fetch data from QMe | "Tôi sẽ fetch lại data từ QMe và ghi đè input files. Bạn xác nhận không?" |
 | Code FT questions | "Tôi sẽ classify [N] responses cho câu [Q_label] theo codelist [X codes]. Bạn xác nhận không?" |
 
@@ -419,6 +420,57 @@ thêm T2B/B2B/NPS.
 
 **Luôn bỏ qua meta code 98/99** (Others/No answer) khỏi mọi phép tính trên — chúng không
 thuộc thang đo.
+
+### Biến phái sinh — `data/derived.json` (tuỳ chọn)
+
+Khi user cần biến **không có sẵn** trong data (nhóm tuổi, user brand, tổng chi tiêu, số brand biết,
+aware tổng hợp, điểm ranking...), tạo trong `output/SURVEY_NAME/data/derived.json` — **không** sửa
+`rawdata.csv`/`metadata.json`. Mỗi lần chạy bảng, pipeline tự đọc file này (nếu có), thêm biến vào
+data + metadata **trong bộ nhớ**, rồi mới tính bảng; re-ingest data mới từ QMe không làm mất biến.
+Bản xem thử ghi ra `data/rawdata_derived.csv` (đừng sửa tay file này — bị ghi đè mỗi lần chạy).
+
+Biến phái sinh dùng như câu thật: `"question": "<name>"` trong banner, stub, filter, `custom_ref`.
+File là 1 **mảng**, chạy theo thứ tự (biến sau dùng được biến trước). Field chung: `name` (bắt đầu bằng
+chữ, chỉ chữ/số/`_`, không trùng câu/cột có sẵn), `op`, `title` (chuỗi hoặc `{vi, en}`, dùng làm
+label/tiêu đề), `base` (filter tuỳ chọn — ngoài base = trống), `scale_class` (tuỳ chọn, SA).
+
+```json
+[
+  { "name": "AGE_GRP", "op": "recode", "title": {"vi": "Nhóm tuổi", "en": "Age group"},
+    "choices": [
+      { "code": 1, "label": "18-24", "filter": { "question": "S6", "range": [18, 24] } },
+      { "code": 2, "label": "25-34", "filter": { "question": "S6", "range": [25, 34] } },
+      { "code": 3, "label": "35+",   "filter": { "question": "S6", "range": [35, null] } }
+    ],
+    "else": { "code": 99, "label": "Không rõ" } },
+
+  { "name": "USER_SEG", "op": "recode", "answer_type": "MA", "title": "Nhóm user",
+    "choices": [
+      { "code": 1, "label": "User A", "filter": { "question": "Q2", "codes": [1] } },
+      { "code": 2, "label": "Không dùng A", "filter": { "not": { "question": "Q2", "codes": [1] } } }
+    ] },
+
+  { "name": "SPEND_TOTAL", "op": "compute", "expr": "sum([Q10_1], [Q10_2]) / 1000", "round": 1 },
+  { "name": "N_AWARE",  "op": "count_ma", "question": "Q_AWE" },
+  { "name": "AWARE_ANY", "op": "combine", "sources": ["Q_TOM", "Q_SPONT", "Q_AWE"] },
+  { "name": "RANK_SCORE", "op": "ranking_score", "question": "Q27", "scores": {"1": 3, "2": 2, "3": 1} }
+]
+```
+
+| op | Ra | Ghi chú |
+|---|---|---|
+| `recode` | SA (mặc định) / MA (`"answer_type": "MA"`) | Mỗi choice có `filter` (cú pháp filter datatable.json). SA: choice khớp **đầu tiên** thắng; không khớp → trống, hoặc `else` nếu có. MA: mỗi choice là 1 cột 0/1 độc lập |
+| `compute` | NUM | `expr`: `[cột hoặc câu 1 cột]`, số, `+ - * /`, ngoặc, `sum/mean/min/max(...)` (theo dòng, bỏ qua trống). Chia 0 → trống. `fillna: 0` coi trống là 0; `round: N` |
+| `count_ma` | NUM | Số code đã chọn của 1 câu MA (`codes` để chỉ đếm một số code); người không được hỏi → trống |
+| `combine` | MA | Hợp (OR) các câu SA/MA trong `sources` theo code; label lấy từ câu đầu có code đó; `choices: [{code, label}]` để chọn code / đổi label |
+| `ranking_score` | multiplenumber | Điểm từng item theo vị trí xếp hạng; mặc định rank1 = N, …, rankN = 1. Trong bảng: `percent` = % xếp hạng item, `mean` = điểm trung bình trên người có xếp hạng |
+
+Filter (ở derived.json lẫn datatable.json) hỗ trợ thêm: `{"question": "S6", "range": [18, 24]}` (số,
+gồm 2 đầu, `null` = không giới hạn) và `{"not": <filter>}`. Định nghĩa sai (câu không tồn tại, tên trùng,
+biểu thức lạ...) → pipeline báo lỗi và dừng.
+
+Sau khi tạo biến mới SA có thang đo → vẫn áp Step 3b/3c (ghi `scale_class` ngay trong derived.json).
+Chưa có: rim weighting (tạo trọng số), stack/unstack data nhiều sản phẩm.
 
 ### Step 4 — Create datatable.json
 
@@ -1404,6 +1456,9 @@ output/SURVEY_NAME/
 ├── data/                     ← rawdata.csv + metadata.json (generated from mcp/, reused)
 │   ├── rawdata.csv
 │   ├── metadata.json
+│   ├── derived.json          ← biến phái sinh (Claude quản lý, tuỳ chọn)
+│   ├── rawdata_derived.csv   ← bản xem rawdata + biến phái sinh (tự sinh, đừng sửa)
+│   ├── weights.csv           ← trọng số (tuỳ chọn, task_id + cột weight)
 │   ├── ft_codelist_Q5.json   ← codelist per FT question (Claude hoặc user tạo)
 │   └── ft_coded.csv          ← binary coded output cho tất cả FT questions
 ├── datatable/                ← Claude manages this file

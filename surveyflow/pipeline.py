@@ -142,6 +142,7 @@ class Pipeline:
 
         # ── Step 3: Table (optional) ───────────────────────────────────────
         if cfg.datatable_config is not None:
+            self._apply_derived(context, data_dir)
             logger.info("── Step 3: Table — compute")
             context["df"]               = context["rawdata"]
             context["datatable_config"] = self._load_datatable_config(
@@ -172,9 +173,40 @@ class Pipeline:
 
     # ── internal ──────────────────────────────────────────────────────────────
 
+    def _apply_derived(self, context: dict, data_dir: Path) -> None:
+        """Add derived variables (data/derived.json) to context rawdata +
+        metadata in memory; rawdata.csv / metadata.json stay untouched. A copy
+        with the derived columns is written to data/rawdata_derived.csv for
+        inspection."""
+        cfg = self.config
+        if cfg.skip_derived:
+            return
+        from surveyflow.steps.derive import apply_derived, load_derived_config
+        from surveyflow.steps.derive.derive import DERIVED_FILE
+        source = cfg.derived_config
+        if source is None:
+            default = data_dir / DERIVED_FILE
+            if not default.exists():
+                return
+            source = str(default)
+        derived = load_derived_config(source)
+        if not derived:
+            return
+        logger.info("── Derived variables: %d definition(s)", len(derived))
+        df, md = apply_derived(context["rawdata"], context["metadata"], derived)
+        context["rawdata"] = df
+        context["metadata"] = md
+        if not cfg.skip_render:
+            out = data_dir / "rawdata_derived.csv"
+            try:
+                df.to_csv(out, index=False, encoding="utf-8-sig")
+                context["rawdata_derived_path"] = str(out)
+            except OSError as e:      # e.g. file open in Excel — not fatal
+                logger.warning("could not write %s: %s", out, e)
+
     @staticmethod
-    def _load_datatable_config(source: str | dict) -> dict:
-        if isinstance(source, dict):
+    def _load_datatable_config(source: str | dict | list) -> dict | list:
+        if isinstance(source, (dict, list)):
             return source
         path = Path(source)
         if not path.exists():

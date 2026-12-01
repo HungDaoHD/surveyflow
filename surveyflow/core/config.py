@@ -52,3 +52,7 @@ class PipelineConfig:
     run_appendix:     bool                 = False  # True → run AppendixStep after table (generates slides.pptx)
     lang:             str                  = "vi"   # Display language for table labels ("vi" | "en" | ...)
     metadata_only:    bool                 = False  # True → parse definition → save metadata.json only (no rawdata needed)
+    # Derived variables applied in memory before the table step.
+    # None → use {data_dir}/derived.json when it exists; path or list → that config.
+    derived_config:   Optional[str | list] = None
+    skip_derived:     bool                 = False  # True → ignore derived.json

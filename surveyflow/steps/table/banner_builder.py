@@ -125,6 +125,8 @@ def eval_filter(df: pd.DataFrame, flt: dict | None,
       {"and": [<filter>, ...]}
       {"or":  [<filter>, ...]}
       {"question": Q, "codes": [c, ...], "op": "any"|"all"}
+      {"question": Q, "range": [lo, hi]}   (numeric, inclusive, null = open)
+      {"not": <filter>}
 
     ``None``/``{}`` returns an all-True mask (no filter) — safe to call
     unconditionally, e.g. ``eval_filter(df, cfg.get("filter"), ...)``.
@@ -141,7 +143,25 @@ def eval_filter(df: pd.DataFrame, flt: dict | None,
         for sub in flt["or"]:
             mask = mask | eval_filter(df, sub, q_pos_to_meta, col_map)
         return mask
+    if "not" in flt:
+        return ~eval_filter(df, flt["not"], q_pos_to_meta, col_map)
     q_ref = flt["question"]
+    if "range" in flt:
+        # numeric range, inclusive: {"question": "AGE", "range": [18, 24]};
+        # null bound = open ({"range": [55, null]} → 55 and above)
+        lo, hi = (list(flt["range"]) + [None, None])[:2]
+        meta = get_meta(q_ref, q_pos_to_meta, col_map)
+        cols = meta.get("rawdata_columns") or []
+        col = cols[0] if cols else (col_map[q_ref] if col_map and q_ref in col_map else q_ref)
+        if col not in df.columns:
+            return pd.Series(False, index=df.index)
+        x = pd.to_numeric(df[col], errors="coerce")
+        mask = x.notna()
+        if lo is not None:
+            mask &= x >= float(lo)
+        if hi is not None:
+            mask &= x <= float(hi)
+        return mask
     codes = [int(c) for c in flt.get("codes", [])]
     op    = flt.get("op", "any")
     meta  = get_meta(q_ref, q_pos_to_meta, col_map)

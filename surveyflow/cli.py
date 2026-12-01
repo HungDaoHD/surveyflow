@@ -62,29 +62,29 @@ output/SURVEY_NAME/
 Usage — chế độ cũ (get_survey_rows)::
 
     surveyflow-run \\
-        --mcp-dir    output/VN8947/mcp \\
-        --output-dir output/VN8947     \\
+        --mcp-dir    output/VN9xxx/mcp \\
+        --output-dir output/VN9xxx     \\
         --version    v1
 
 Usage — chế độ mới (prepare_survey_data_file)::
 
     surveyflow-run \\
-        --mcp-dir    output/VN8947/mcp              \\
-        --export-csv output/VN8947/mcp/data_export.csv \\
-        --output-dir output/VN8947                  \\
+        --mcp-dir    output/VN9xxx/mcp              \\
+        --export-csv output/VN9xxx/mcp/data_export.csv \\
+        --output-dir output/VN9xxx                  \\
         --version    v1
 
 Usage — chỉ chạy bảng (data/ đã có sẵn)::
 
     surveyflow-run \\
-        --output-dir output/VN8947 \\
+        --output-dir output/VN9xxx \\
         --version    v2
 
 Usage — ép chạy lại ingestion::
 
     surveyflow-run \\
-        --mcp-dir         output/VN8947/mcp \\
-        --output-dir      output/VN8947     \\
+        --mcp-dir         output/VN9xxx/mcp \\
+        --output-dir      output/VN9xxx     \\
         --version         v3                \\
         --force-ingestion
 
@@ -92,9 +92,9 @@ Usage — input xlsx phẳng "Question"+"Data" (định dạng nguồn thay th�
 surveyflow.steps.ingestion.flat_xlsx_import để biết heuristic gom nhóm)::
 
     surveyflow-run \\
-        --xlsx-input      "VN9013 - Lighting product.xlsx" \\
-        --mcp-dir         output/VN9013/mcp \\
-        --output-dir      output/VN9013                    \\
+        --xlsx-input      "VN9xxx - Survey.xlsx" \\
+        --mcp-dir         output/VN9xxx/mcp \\
+        --output-dir      output/VN9xxx                    \\
         --version         v1
 """
 from __future__ import annotations

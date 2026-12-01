@@ -34,7 +34,7 @@ class PipelineConfig:
         ``prepare_survey_data_file``). Mặc định ``None``. Dùng thay cho ``rows_pages``;
         nếu có thì IngestionStep ưu tiên chế độ export.
     output_dir : str
-        Thư mục output gốc của survey (VD ``"output/VN8947"``). Mặc định ``"."``.
+        Thư mục output gốc của survey (VD ``"output/VN9xxx"``). Mặc định ``"."``.
         Bên trong sẽ tạo ``data/`` (nếu ``data_dir`` không set) và thư mục version
         ``{output_dir}/{version}/`` chứa datatable.xlsx, chart_data.json, slides.pptx,
         analysis.xlsx, file export.

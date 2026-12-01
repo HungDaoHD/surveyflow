@@ -480,7 +480,7 @@ class RowGroupBlock:
     sub_blocks : list[StubBlock]
         1 block cho mỗi câu trong ``items`` của row_group (bỏ câu không có dữ liệu).
     """
-    row_label: str              # e.g. "1. Castrol"
+    row_label: str              # e.g. "1. Brand A"
     row_code:  str              # e.g. "1"
     sub_blocks: list[StubBlock]
 

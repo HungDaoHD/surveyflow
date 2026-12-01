@@ -32,3 +32,9 @@ spss = ["pyreadstat>=1.2"]
 [tool.hatch.build.targets.wheel]
 packages = ["surveyflow"]
 
+
+# Source distribution: only the package, its tests and the README. Internal
+# docs (CLAUDE.md, docs/, .skill_work/, tools/, examples/, main.py) stay out of
+# the public PyPI release.
+[tool.hatch.build.targets.sdist]
+include = ["/surveyflow", "/tests", "/README.md", "/pyproject.toml"]

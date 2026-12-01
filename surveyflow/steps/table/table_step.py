@@ -128,7 +128,7 @@ def _safe_sheet_name(sub_title: str, base_name: str, used: set[str]) -> str:
     openpyxl chỉ *cảnh báo* ("Title is more than 31 characters …") khi nhận
     title dài hơn — không cắt ngắn cũng không raise, nên tên quá dài được ghi
     nguyên văn và file .xlsx có thể không mở sạch được trong Excel thật.
-    ``sub_title`` là text tự do (VD "Appendix - Hảo Hảo") nên dễ đẩy
+    ``sub_title`` là text tự do (VD "Appendix - Brand A") nên dễ đẩy
     ``"{sub_title} - {base_name}"`` vượt 31 ký tự → cắt ngắn ở đây: giữ nguyên
     ``base_name`` ngắn/có nghĩa ("Count"/"Pct"/"Sig"), rút ngắn ``sub_title``,
     rồi thêm hậu tố số ``" (2)"``, ``" (3)"``... khi trùng để 2 tên bị cắt

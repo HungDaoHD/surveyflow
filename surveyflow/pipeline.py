@@ -45,8 +45,8 @@ class Pipeline:
     >>> pipeline = Pipeline(PipelineConfig(
     ...     definition       = definition,
     ...     rows_pages       = rows_pages,
-    ...     output_dir       = "output/VN8947",
-    ...     datatable_config = "output/VN8947/datatable/datatable.json",
+    ...     output_dir       = "output/VN9xxx",
+    ...     datatable_config = "output/VN9xxx/datatable/datatable.json",
     ...     version          = "v1",
     ... ))
     >>> result = pipeline.run()
@@ -54,9 +54,9 @@ class Pipeline:
     Usage — chỉ chạy bảng (data đã có sẵn)
     --------------------------------------
     >>> pipeline = Pipeline(PipelineConfig(
-    ...     output_dir       = "output/VN8947",
+    ...     output_dir       = "output/VN9xxx",
     ...     skip_ingestion   = True,
-    ...     datatable_config = "output/VN8947/datatable/datatable.json",
+    ...     datatable_config = "output/VN9xxx/datatable/datatable.json",
     ...     version          = "v2",
     ... ))
     >>> result = pipeline.run()

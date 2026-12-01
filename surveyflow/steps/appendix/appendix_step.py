@@ -27,7 +27,7 @@ class AppendixStep(Step):
     context["chart_data_path"] : str
         Đường dẫn chart_data.json do ``TableStep.render_chart_data()`` ghi ra.
         slides.pptx được ghi cùng thư mục với file này (cạnh datatable.xlsx, VD
-        ``output/VN8947/v1/``). Lưu ý: step không đọc ``context["output_dir"]``.
+        ``output/VN9xxx/v1/``). Lưu ý: step không đọc ``context["output_dir"]``.
 
     Writes (key ghi vào context)
     ----------------------------

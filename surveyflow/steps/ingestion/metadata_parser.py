@@ -665,7 +665,7 @@ def parse_metadata(definition: dict) -> dict:
                     "row_index":    row_code,
                     "answer_type":  sub_atype,
                     "label":        sub_col_name,   # = rawdata column name (e.g. Q9_1_r1)
-                    "row_label":    row_label,       # choice text (e.g. "Wakodo")
+                    "row_label":    row_label,       # choice text (e.g. "Brand A")
                     "title_i18n":   None,            # AI-summarized title (vi/en); see CLAUDE.md
                     "choices_i18n": cols_i18n,
                 }

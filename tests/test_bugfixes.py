@@ -149,6 +149,25 @@ def test_area_recode_unknown_province_gets_code(tmp_path):
     assert ch["9000"]["vi"] == "Alpha City" and ch["9001"]["vi"] == "Zeta Town"
 
 
+
+def test_area_recode_district_province_uses_province_code(tmp_path):
+    # Câu area chọn tới cấp quận: QMe export "Quận; Tỉnh" → mã tỉnh, không phải 9000+
+    from surveyflow.steps.ingestion.export_parser import recode_area_questions
+    meta = {"questions": {"1": {"label": "AREA", "synthetic_type": "area", "choices_i18n": {}}}}
+    df = pd.DataFrame({"AREA": ["Cầu Giấy; Hà Nội", "Gò Vấp; Hồ Chí Minh",
+                                "Hà Nội", "Phố Lạ; Tỉnh Lạ"]})
+    recode_area_questions(df, meta, tmp_path / "metadata.json")
+    assert df["AREA"].tolist() == [12, 11, 12, 9000]
+    assert meta["questions"]["1"]["choices_i18n"]["9000"]["vi"] == "Phố Lạ; Tỉnh Lạ"
+
+
+def test_encode_records_area_district_province():
+    from surveyflow.steps.ingestion.data_parser import _area_alias_code
+    assert _area_alias_code("Ninh Kiều; Cần Thơ") == 10
+    assert _area_alias_code(" dầu tiếng ;  bình dương ") == 16
+    assert _area_alias_code("Đà Nẵng") == 14
+    assert _area_alias_code("Không rõ") is None
+
 # ── quality: contradiction rules given as a list ──────────────────────────────
 
 def test_quality_condition_list_is_and():

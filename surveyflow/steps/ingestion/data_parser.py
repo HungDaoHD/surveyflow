@@ -649,6 +649,23 @@ _AREA_ALIASES: dict[str, int] = {
     "thừa thiên huế": 2109, "thua thien hue": 2109, "huế": 2109, "hue": 2109,
 }
 
+
+def _area_alias_code(text: str) -> int | None:
+    """Tra mã tỉnh QMe cho một câu trả lời area; None nếu không nhận dạng được.
+
+    Thử nguyên chuỗi trước. Câu area chọn tới cấp quận/huyện được QMe export dạng
+    ``"Quận; Tỉnh"`` (VD ``"Cầu Giấy; Hà Nội"``) → khi không khớp, thử phần sau
+    dấu ``;`` cuối cùng (tên tỉnh).
+    """
+    tl = str(text).strip().lower()
+    if tl in _AREA_ALIASES:
+        return _AREA_ALIASES[tl]
+    if ";" in tl:
+        province = tl.rsplit(";", 1)[1].strip()
+        if province in _AREA_ALIASES:
+            return _AREA_ALIASES[province]
+    return None
+
 _GENDER_RECODE: dict[str, int] = {
     "nam": 1, "male": 1, "1": 1, "m": 1,
     "nữ": 2, "nu": 2, "female": 2, "2": 2, "f": 2,
@@ -800,8 +817,9 @@ def encode_records(
             tl = text.lower()
             if tl in code_map:
                 continue
-            if tl in _AREA_ALIASES:
-                code_map[tl] = _AREA_ALIASES[tl]
+            alias_code = _area_alias_code(text)
+            if alias_code is not None:
+                code_map[tl] = alias_code
             else:
                 while str(next_code) in choices:
                     next_code += 1

@@ -672,7 +672,8 @@ def recode_area_questions(
 
     Quy tắc:
     - Giá trị text được so (không phân biệt hoa/thường) với _AREA_ALIASES (danh sách 63
-      tỉnh QMe).
+      tỉnh QMe). Dạng ``"Quận; Tỉnh"`` (câu chọn tới cấp quận/huyện) được tra theo
+      phần tỉnh sau dấu ``;``.
     - Tỉnh nhận dạng được → mã QMe tương ứng (10–71, 2109).
     - Text không nhận dạng được → tự gán code từ 9000 trở lên (theo thứ tự chữ cái, để
       ổn định giữa các lần ingest), thêm vào ``choices_i18n`` với nhãn là text gốc, kèm
@@ -695,7 +696,7 @@ def recode_area_questions(
     None
     """
     # Lazy imports to avoid circular dependency
-    from surveyflow.steps.ingestion.data_parser import _AREA_ALIASES
+    from surveyflow.steps.ingestion.data_parser import _area_alias_code
     from surveyflow.steps.ingestion.metadata_parser import AREA_BASE_CHOICES
     import copy as _copy
 
@@ -727,8 +728,8 @@ def recode_area_questions(
 
             # Text → lookup in alias table (case-insensitive)
             tl = val_str.lower()
-            if tl in _AREA_ALIASES:
-                code = _AREA_ALIASES[tl]
+            code = _area_alias_code(val_str)
+            if code is not None:
                 recode_map[val] = code
             elif val_str:
                 unknown.setdefault(tl, []).append(val)

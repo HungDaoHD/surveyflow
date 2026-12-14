@@ -747,6 +747,14 @@ surveyflow-codeframe "codeframe.xlsx" --data-dir output/SURVEY_NAME/data
 giữ câu khác). Respondent có dòng nhưng CODING trống → code 99 "No answer". Code dùng mà không có trong
 codelist → vẫn nhận, label "Code N", có cảnh báo — báo user. `RESPONDENTID` phải là task_id.
 
+### Net / combine verbatim câu FT ngay trong datatable
+
+Khi user muốn gộp verbatim câu FT mà **không** cần coding (VD câu brand ghi tay: "Oreo", "oreo ", "OREO"):
+thêm câu FT gốc vào stub, ghi `ft_codes` (`[{"code", "text"}]`) + group trong `choices` như câu SA.
+Verbatim được so khớp không phân biệt hoa/thường/khoảng trắng/dấu câu-ký hiệu ở 2 đầu; verbatim mới (chưa có trong `ft_codes`)
+tự nằm cuối bảng. Xem README 4.7 và `surveyflow/steps/table/ft_codes.py`. Không xoá entry cũ trong
+`ft_codes` dù data không còn (group tham chiếu code).
+
 ### Cột Reply / AI probing của câu FT
 
 Ingestion giữ các cột phụ của câu FT (trước đây bị bỏ): ô nhập "Reply n - …" → `{Q}_Reply_1`,

@@ -30,6 +30,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats as _scipy_stats
 
+from surveyflow.steps.table.ft_codes import ft_code_series, ft_render_plan, merge_ft_codes
+
 logger = logging.getLogger(__name__)
 
 from surveyflow.steps.table.banner_builder import BannerColumn, _ma_col_map
@@ -1976,7 +1978,9 @@ def compute_table(
       trung bình).
     - ``ranking`` → :class:`RankingBlock` theo ``ranking_mode`` (``"rank_dist"``
       mặc định, giới hạn ``ranking_top_n``; hoặc ``"any_rank"``).
-    - ``FT`` → mỗi giá trị text khác rỗng 1 dòng % (sort chữ cái, không sig).
+    - ``FT`` → mỗi verbatim (chuẩn hoá, không phân biệt hoa/thường) 1 dòng %,
+      code ổn định theo ``ft_codes``; net/combine bằng ``choices`` như SA;
+      verbatim mới nối cuối (xem ``ft_codes.py``).
     - ``multiplenumber`` → % có nhập theo từng category; ``mean`` dùng base cả
       câu làm mẫu số chung (category thiếu = 0) nên tổng mean các category bằng
       tổng của câu constant-sum; std/se/min/max dùng tập giá trị đã nhập của
@@ -2082,6 +2086,29 @@ def compute_table(
 
     blocks: list[StubBlock | RowGroupBlock | RankingBlock] = []
     n = len(banner_cols)
+
+    # ── FT pre-pass: verbatim → code column "__ft_<idx>" (see ft_codes.py) ──
+    # Must run BEFORE slicing sub_dfs so every banner slice carries the column.
+    # df is not mutated in place (assign returns a copy).
+    ft_ctx: dict[int, tuple[str, list[dict]]] = {}
+    _ft_new_cols: dict[str, pd.Series] = {}
+    for _idx, _sc in enumerate(stub_configs):
+        if _sc.get("filter") or _sc.get("row_group") or _sc.get("type") == "custom_ref":
+            continue
+        _q = _sc.get("question")
+        _m = _get_meta(_q) if _q else None
+        if not _m or _m.get("answer_type") != "FT":
+            continue
+        _src = _resolve(_q)
+        if _src not in df.columns:
+            continue
+        _merged = merge_ft_codes(df[_src], _sc.get("ft_codes"))
+        _col = f"__ft_{_idx}"
+        _ft_new_cols[_col] = ft_code_series(df[_src], _merged)
+        ft_ctx[_idx] = (_col, _merged)
+    if _ft_new_cols:
+        df = df.assign(**_ft_new_cols)
+
     # Pre-slice once — reused for every question and every stat below.
     sub_dfs: list[pd.DataFrame] = [df[bc.mask] for bc in banner_cols]
 
@@ -2816,29 +2843,48 @@ def compute_table(
             range(n), df,
         )
 
-        # ── FT (freetext) question — dynamic choices auto-discovered from rawdata ──
-        # Unique non-empty text values become percent rows (like SA with no predefined codes).
-        # Sig test is not available for text values.
+        # ── FT (freetext) question — verbatims coded by the pre-pass ──────────
+        # Each normalised verbatim (case/whitespace-insensitive) has a stable
+        # code ("ft_codes"); "choices" groups net/combine them like SA codes.
+        # Row order: saved "choices" order, unseen verbatims appended at the end
+        # (see ft_codes.ft_render_plan). Sig works as for an SA column.
         if atype == "FT":
-            ft_series = df[q_col].dropna().astype(str).str.strip()
-            ft_unique  = sorted(ft_series[ft_series != ""].unique())
+            ft_col, ft_merged = ft_ctx.get(q_idx - 1, (None, None))
+            if ft_col is None:
+                continue
+            ft_labels = {str(e["code"]): e["text"] for e in ft_merged}
+            ft_codes_all = list(ft_labels)
+            ft_bases = _bases(lambda i: _base_count(sub_dfs[i], ft_col), range(n), df)
+            ft_batch = [_code_counts_sc_batch(sub_dfs[i], ft_col, ft_codes_all) for i in range(n)]
+            ft_sigs = _compute_sig_for_col(ft_col, ft_codes_all, df, banner_cols, sig_config)
+
+            def _ft_row(codes: list[str], label: str, row_type: str, sig: dict,
+                        code: "str | None" = None) -> StubRow:
+                """Dòng % cho hợp các code *codes* của câu FT."""
+                cnts_ = {i: sum(ft_batch[i][c] for c in codes) for i in range(n)}
+                pcts_ = {i: cnts_[i] / ft_bases[i] if ft_bases[i] else 0.0 for i in range(n)}
+                return StubRow(label=label, row_type=row_type, counts=cnts_,
+                               values=pcts_, sig_marks=sig, code=code)
+
             ft_rows: list[StubRow] = []
             for stat in req_stats:
                 if stat == "base":
-                    ft_rows.extend(_base_rows(bases, df))
+                    ft_rows.extend(_base_rows(ft_bases, df))
                 elif stat == "percent":
-                    for val in ft_unique:
-                        cnts_ft: dict[int, int]   = {}
-                        pcts_ft: dict[int, float] = {}
-                        for i in range(n):
-                            cnt     = _wsum(sub_dfs[i], sub_dfs[i][q_col].astype(str).str.strip().eq(val)
-                                            & sub_dfs[i][q_col].notna())
-                            cnts_ft[i] = cnt
-                            pcts_ft[i] = cnt / bases[i] if bases[i] else 0.0
-                        ft_rows.append(StubRow(
-                            label=val, row_type="percent",
-                            counts=cnts_ft, values=pcts_ft,
-                        ))
+                    for item in ft_render_plan(sc.get("choices"), ft_merged):
+                        if item[0] == "code":
+                            c = item[1]
+                            ft_rows.append(_ft_row([c], ft_labels[c], "percent",
+                                                   ft_sigs.get(c, {}), code=c))
+                            continue
+                        _, g_label, g_codes, g_type = item
+                        ft_rows.append(_ft_row(
+                            g_codes, g_label, "group",
+                            _compute_sig_group(ft_col, g_codes, df, banner_cols, sig_config)))
+                        if g_type == "netted":
+                            for c in g_codes:
+                                ft_rows.append(_ft_row([c], ft_labels[c], "percent",
+                                                       ft_sigs.get(c, {}), code=c))
             if ft_rows:
                 blocks.append(StubBlock(
                     question_code=q.upper(),

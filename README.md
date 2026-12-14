@@ -313,6 +313,18 @@ sửa, ingest lại không mất biến. Biến mới dùng như câu thật (ba
 - Dù cách nào, mỗi lần chạy bảng pipeline tự nạp câu đã code thành câu MA **`<Q>_OE`** — thêm vào
   stub như câu MA bình thường. Net trong codelist → group `"codes"` trong `choices`.
 
+- **Net / combine verbatim trực tiếp (không cần coding)**: đưa câu FT gốc vào stub — mỗi verbatim
+  1 dòng, verbatim chỉ khác hoa/thường/khoảng trắng/dấu câu-ký hiệu ở 2 đầu (và dựng sẵn/tổ hợp Unicode) được coi là 1. Code
+  ổn định lưu trong stub entry, group dùng `choices` giống SA (`type` mặc định `"netted"`):
+  ```json
+  { "question": "Q10", "stats": ["base", "percent"],
+    "ft_codes": [ {"code": 1, "text": "Oreo"}, {"code": 2, "text": "Cosy"} ],
+    "choices":  [ {"label": "Bánh quy", "codes": [1, 2], "type": "netted"} ] }
+  ```
+  Verbatim nằm trong group không hiện riêng (netted → hiện dưới group; combine → gộp hẳn). Verbatim
+  chưa có trong `ft_codes` (VD sau khi refresh data) được gán code mới và nằm **cuối** bảng. Thuật toán
+  ở `steps/table/ft_codes.py`, phải khớp bản JS trong editor apdp.
+
 ### 4.8 Appendix PowerPoint
 
 Mỗi lần chạy bảng tự sinh `chart_data.json`. Tạo slide chart (mỗi câu 1 slide, chart chỉnh sửa được):

@@ -9,9 +9,11 @@ Thuật toán phải GIỐNG HỆT bản JS trong editor của apdp (``ftMergeCo
 
 - Chuẩn hoá hiển thị: Unicode NFC → gộp khoảng trắng liên tiếp thành 1 → bỏ
   khoảng trắng + dấu câu/ký hiệu (Unicode P*, S*) ở 2 đầu (bỏ xong rỗng thì giữ
-  nguyên). Key so khớp = dạng hiển thị viết thường, nên verbatim
-  chỉ khác hoa/thường được coi là 1.
-- Code đã lưu trong ``ft_codes`` giữ nguyên (kể cả khi data không còn).
+  nguyên). Key so khớp = dạng hiển thị viết thường, bỏ HẾT khoảng trắng, nên
+  verbatim chỉ khác hoa/thường/khoảng trắng ("Red bull" = "Redbull") là 1.
+- Code đã lưu trong ``ft_codes`` giữ nguyên (kể cả khi data không còn). Nhiều
+  code đã lưu cùng key (lưu theo quy tắc cũ) → giữ code đầu, các code sau thành
+  ``aliases`` của nó; group tham chiếu code alias được đổi sang code giữ lại.
 - Verbatim mới → code ``max + 1 ...``, xếp theo tần suất giảm dần, hoà thì theo
   key (so sánh code point). Text hiển thị = biến thể gặp nhiều nhất (hoà → gặp
   trước).
@@ -52,9 +54,14 @@ def _is_edge(ch: str) -> bool:
     return ch.isspace() or unicodedata.category(ch)[0] in "PS"
 
 
+def _key(t: str) -> str:
+    """Key từ dạng hiển thị đã chuẩn hoá: viết thường, bỏ hết khoảng trắng."""
+    return _WS_RE.sub("", t.lower())
+
+
 def norm_key(v: object) -> str:
-    """Key so khớp verbatim: :func:`norm_text` viết thường."""
-    return norm_text(v).lower()
+    """Key so khớp verbatim: :func:`norm_text` viết thường, bỏ hết khoảng trắng."""
+    return _key(norm_text(v))
 
 
 def merge_ft_codes(values: Iterable, saved: "list[dict] | None" = None) -> list[dict]:
@@ -70,8 +77,8 @@ def merge_ft_codes(values: Iterable, saved: "list[dict] | None" = None) -> list[
     Returns
     -------
     list[dict]
-        ``[{"code", "text", "key", "count", "is_new"}]`` — code đã lưu trước
-        (theo thứ tự lưu), verbatim mới nối sau.
+        ``[{"code", "text", "key", "count", "is_new"[, "aliases"]}]`` — code đã
+        lưu trước (theo thứ tự lưu), verbatim mới nối sau.
     """
     counts: dict[str, int] = {}
     variants: dict[str, dict[str, int]] = {}
@@ -79,7 +86,7 @@ def merge_ft_codes(values: Iterable, saved: "list[dict] | None" = None) -> list[
         t = norm_text(v)
         if not t:
             continue
-        k = t.lower()
+        k = _key(t)
         counts[k] = counts.get(k, 0) + 1
         vd = variants.setdefault(k, {})
         vd[t] = vd.get(t, 0) + 1   # dict giữ thứ tự gặp đầu tiên
@@ -93,11 +100,14 @@ def merge_ft_codes(values: Iterable, saved: "list[dict] | None" = None) -> list[
         except (TypeError, ValueError):
             continue
         text = norm_text(e.get("text", ""))
-        key = text.lower()
-        if not key or key in used_keys or code in used_codes:
+        key = _key(text)
+        if not key or code in used_codes:
+            continue
+        used_codes.add(code)
+        if key in used_keys:   # same key as an earlier saved code → alias of it
+            next(o for o in out if o["key"] == key).setdefault("aliases", []).append(code)
             continue
         used_keys.add(key)
-        used_codes.add(code)
         out.append({"code": code, "text": text, "key": key,
                     "count": counts.get(key, 0), "is_new": False})
 
@@ -120,6 +130,11 @@ def ft_code_series(series: pd.Series, merged: list[dict]) -> pd.Series:
     return series.map(lambda v: kmap.get(norm_key(v), float("nan"))).astype(float)
 
 
+def ft_alias_map(merged: list[dict]) -> dict[str, str]:
+    """``{code alias: code giữ lại}`` (chuỗi) từ field ``aliases`` của *merged*."""
+    return {str(a): str(e["code"]) for e in merged for a in e.get("aliases", [])}
+
+
 def ft_render_plan(choices_cfg: "list[dict] | None", merged: list[dict]) -> list[tuple]:
     """Thứ tự dòng hiển thị cho 1 câu FT.
 
@@ -136,7 +151,14 @@ def ft_render_plan(choices_cfg: "list[dict] | None", merged: list[dict]) -> list
     list[tuple]
         ``("code", "3")`` hoặc ``("group", label, ["1", "4"], type)``.
     """
-    cfg = choices_cfg or []
+    amap = ft_alias_map(merged)
+    cfg = []
+    for e in choices_cfg or []:
+        if isinstance(e.get("codes"), list):
+            e = {**e, "codes": list(dict.fromkeys(amap.get(str(c), str(c)) for c in e["codes"]))}
+        elif "code" in e:
+            e = {**e, "code": amap.get(str(e["code"]), str(e["code"]))}
+        cfg.append(e)
     avail = [str(e["code"]) for e in merged if e["count"] > 0]
     avail_set = set(avail)
     hidden = {str(e["code"]) for e in cfg if "code" in e and e.get("hidden")}
@@ -164,3 +186,38 @@ def ft_render_plan(choices_cfg: "list[dict] | None", merged: list[dict]) -> list
             plan.append(("code", c))
             emitted.add(c)
     return plan
+
+
+def other_key_codes(key) -> list[str]:
+    """Key của ``other_ft`` → danh sách code Other (chuỗi, tăng dần, không trùng).
+
+    ``"13"`` → ``["13"]``; ``"2,3,10"`` → ``["2", "3", "10"]``. Key lỗi → ``[]``.
+    """
+    out: set[int] = set()
+    for part in str(key).split(","):
+        part = part.strip()
+        if not part.isdigit():
+            return []
+        out.add(int(part))
+    return [str(c) for c in sorted(out)]
+
+
+def other_pool_values(texts: list) -> list:
+    """Gộp nhiều cột text Other (cùng index, theo thứ tự code) thành list giá trị để merge.
+
+    Mỗi respondent: duyệt các cột theo thứ tự, lấy :func:`norm_text`, bỏ ô rỗng và
+    verbatim đã gặp ở cột trước (so theo key) → 1 respondent chỉ đếm 1 lần cho
+    mỗi verbatim. 1 cột → giống hệt các ô của cột đó.
+    """
+    if not texts:
+        return []
+    out: list = []
+    for row in zip(*[list(t) for t in texts]):
+        seen: set[str] = set()
+        for v in row:
+            t = norm_text(v)
+            k = _key(t)
+            if t and k not in seen:
+                seen.add(k)
+                out.append(t)
+    return out

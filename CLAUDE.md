@@ -751,9 +751,13 @@ codelist → vẫn nhận, label "Code N", có cảnh báo — báo user. `RESPO
 
 Khi user muốn gộp verbatim câu FT mà **không** cần coding (VD câu brand ghi tay: "Oreo", "oreo ", "OREO"):
 thêm câu FT gốc vào stub, ghi `ft_codes` (`[{"code", "text"}]`) + group trong `choices` như câu SA.
-Verbatim được so khớp không phân biệt hoa/thường/khoảng trắng/dấu câu-ký hiệu ở 2 đầu; verbatim mới (chưa có trong `ft_codes`)
+Verbatim được so khớp không phân biệt hoa/thường/khoảng trắng (bỏ hết khoảng trắng: "Red bull" = "Redbull")/dấu câu-ký hiệu ở 2 đầu; verbatim mới (chưa có trong `ft_codes`)
 tự nằm cuối bảng. Xem README 4.7 và `surveyflow/steps/table/ft_codes.py`. Không xoá entry cũ trong
 `ft_codes` dù data không còn (group tham chiếu code).
+
+Verbatim "Khác (ghi rõ)" của câu SA/MA: thêm `"other_ft": {"<code Other>": {"ft_codes": [...], "choices": [...]}}`
+vào stub entry của câu gốc → verbatim hiện thành dòng con (`- …`) ngay dưới dòng code Other (README 4.7).
+Key nhiều code (`"2,3,...,10"`) → gộp verbatim các cột đó, hiện dưới dòng group có đúng tập code đó.
 
 ### Cột Reply / AI probing của câu FT
 

@@ -314,7 +314,7 @@ sửa, ingest lại không mất biến. Biến mới dùng như câu thật (ba
   stub như câu MA bình thường. Net trong codelist → group `"codes"` trong `choices`.
 
 - **Net / combine verbatim trực tiếp (không cần coding)**: đưa câu FT gốc vào stub — mỗi verbatim
-  1 dòng, verbatim chỉ khác hoa/thường/khoảng trắng/dấu câu-ký hiệu ở 2 đầu (và dựng sẵn/tổ hợp Unicode) được coi là 1. Code
+  1 dòng, verbatim chỉ khác hoa/thường/khoảng trắng (bỏ hết: "Red bull" = "Redbull")/dấu câu-ký hiệu ở 2 đầu (và dựng sẵn/tổ hợp Unicode) được coi là 1. Code
   ổn định lưu trong stub entry, group dùng `choices` giống SA (`type` mặc định `"netted"`):
   ```json
   { "question": "Q10", "stats": ["base", "percent"],
@@ -323,7 +323,28 @@ sửa, ingest lại không mất biến. Biến mới dùng như câu thật (ba
   ```
   Verbatim nằm trong group không hiện riêng (netted → hiện dưới group; combine → gộp hẳn). Verbatim
   chưa có trong `ft_codes` (VD sau khi refresh data) được gán code mới và nằm **cuối** bảng. Thuật toán
-  ở `steps/table/ft_codes.py`, phải khớp bản JS trong editor apdp.
+  ở `steps/table/ft_codes.py`, phải khớp bản JS trong editor apdp. Nhiều code đã lưu trùng key (lưu theo quy
+  tắc cũ) → giữ code đầu, code sau thành alias; group tham chiếu code alias tự đổi sang code giữ lại.
+
+- **Verbatim "Khác (ghi rõ)" dưới dòng code Other (câu SA/MA)**: bật theo từng code Other bằng key
+  `other_ft` (không có key → bảng như cũ). Text lấy từ cột `<Q>_o<code>` (`rawdata_other_columns`),
+  chỉ tính respondent có chọn code đó; % trên base của câu gốc; không sig; dòng không có code (chart /
+  appendix bỏ qua). Gộp verbatim, `ft_codes`, group và verbatim mới ở cuối y như câu FT:
+  ```json
+  { "question": "Q16", "stats": ["base", "percent"],
+    "other_ft": { "13": { "ft_codes": [ {"code": 1, "text": "Dễ mua"} ],
+                          "choices":  [ {"label": "Tiện", "codes": [1], "type": "netted"} ] } } }
+  ```
+  Nhãn: `- <verbatim>`, group `- <label>`, verbatim con của group netted `-- <verbatim>`.
+
+  Gộp verbatim của nhiều code Other (VD câu nhớ nhãn hiệu: ô 1 = nhớ đầu tiên, ô 2–10 = các nhãn khác):
+  key là danh sách code `"2,3,4,5,6,7,8,9,10"` → verbatim của mọi cột đó gộp chung, mỗi respondent
+  tính 1 lần / verbatim, hiện dưới **dòng group** có đúng tập code đó (cần có group trong `choices`):
+  ```json
+  { "question": "Q11",
+    "choices":  [ {"label": "Nhãn hiệu khác", "codes": [2,3,4,5,6,7,8,9,10], "type": "combine"} ],
+    "other_ft": { "1": {}, "2,3,4,5,6,7,8,9,10": {} } }
+  ```
 
 ### 4.8 Appendix PowerPoint
 

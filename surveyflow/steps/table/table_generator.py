@@ -30,7 +30,9 @@ import numpy as np
 import pandas as pd
 from scipy import stats as _scipy_stats
 
-from surveyflow.steps.table.ft_codes import ft_code_series, ft_render_plan, merge_ft_codes
+from surveyflow.steps.table.ft_codes import (
+    ft_code_series, ft_render_plan, merge_ft_codes, other_key_codes, other_pool_values,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +235,56 @@ def _render_unified_choices_rows(
             by_label.setdefault(row.label, row)
         result = [r for r in result if r is not None]
 
+    return result
+
+
+def _insert_other_rows(pct_rows: list, oth: dict, sub_dfs: list, bases, n: int,
+                       grp_codes: dict) -> list:
+    """Chèn dòng verbatim "Khác (ghi rõ)" dưới dòng code Other / dòng group gộp.
+
+    *oth* = ``{key: (các cột code verbatim, merged, choices, tập code)}`` từ
+    pre-pass ``other_ft`` của :func:`compute_table`. Key 1 code → chèn dưới
+    mỗi dòng percent của code đó; key nhiều code → dưới dòng group có đúng tập
+    code đó (*grp_codes*: ``id(row) → tập code`` của các dòng group).
+    Đếm respondent (1 lần / verbatim dù ghi ở nhiều cột); % trên base câu gốc;
+    không sig; ``code`` None (chart/appendix bỏ qua). Nhãn ``"- <verbatim>"``,
+    group ``"- <label>"``, verbatim con của group netted ``"-- <verbatim>"``.
+    """
+    by_set = {v[3]: k for k, v in oth.items() if len(v[3]) > 1}
+    cache: dict[str, list] = {}
+
+    def _rows_for(key: str) -> list:
+        if key in cache:
+            return cache[key]
+        cols, merged, cfg, _ = oth[key]
+        labels = {str(e["code"]): e["text"] for e in merged}
+
+        def _mk(codes: list, label: str) -> StubRow:
+            targets = [float(c) for c in codes]
+            cnts = {i: _wsum(sub_dfs[i], sub_dfs[i][cols].isin(targets).any(axis=1)) for i in range(n)}
+            pcts = {i: cnts[i] / bases[i] if bases[i] else 0.0 for i in range(n)}
+            return StubRow(label=label, row_type="percent", counts=cnts, values=pcts)
+
+        out: list = []
+        for item in ft_render_plan(cfg, merged):
+            if item[0] == "code":
+                out.append(_mk([item[1]], "- " + labels[item[1]]))
+                continue
+            _, g_label, g_codes, g_type = item
+            out.append(_mk(g_codes, "- " + g_label))
+            if g_type == "netted":
+                for c in g_codes:
+                    out.append(_mk([c], "-- " + labels[c]))
+        cache[key] = out
+        return out
+
+    result: list = []
+    for r in pct_rows:
+        result.append(r)
+        if r.row_type == "percent" and r.code is not None and str(r.code) in oth:
+            result.extend(_rows_for(str(r.code)))
+        elif r.row_type == "group" and grp_codes.get(id(r)) in by_set:
+            result.extend(_rows_for(by_set[grp_codes[id(r)]]))
     return result
 
 
@@ -2106,6 +2158,53 @@ def compute_table(
         _col = f"__ft_{_idx}"
         _ft_new_cols[_col] = ft_code_series(df[_src], _merged)
         ft_ctx[_idx] = (_col, _merged)
+    # ── "Other (specify)" pre-pass: SA/MA stub items with "other_ft" ──────
+    # Key = 1 Other code ("13") → sub-rows under that code's row; or several
+    # codes "2,3,...,10" → verbatims of all those text columns pooled, sub-rows
+    # under the group row with exactly those codes. Only respondents who picked
+    # the code count for its column. Each column → code column
+    # "__oth_<idx>_<k>_<code>" (see ft_codes.other_pool_values for the merge).
+    other_ctx: dict[int, dict[str, tuple[list[str], list[dict], list, frozenset]]] = {}
+    for _idx, _sc in enumerate(stub_configs):
+        _oft = _sc.get("other_ft")
+        if not isinstance(_oft, dict) or not _oft:
+            continue
+        if _sc.get("row_group") or _sc.get("type") == "custom_ref":
+            continue
+        _q = _sc.get("question")
+        _m = _get_meta(_q) if _q else None
+        if not _m or _m.get("answer_type") not in ("SA", "MA"):
+            continue
+        _ocols = {}
+        for _oc in _m.get("rawdata_other_columns") or []:
+            _mm = re.search(r"_o(\d+)$", str(_oc))
+            if _mm and _oc in df.columns:
+                _ocols[_mm.group(1)] = _oc
+        for _k, (_key, _cfg) in enumerate(_oft.items()):
+            _codes = other_key_codes(_key)
+            if not _codes or any(c not in _ocols for c in _codes):
+                continue
+            _cfg = _cfg if isinstance(_cfg, dict) else {}
+            _texts = []
+            for _code in _codes:
+                if _m.get("answer_type") == "MA":
+                    _bin = _ma_col_map(_m.get("rawdata_columns") or []).get(_code)
+                    _sel = (pd.to_numeric(df[_bin], errors="coerce") > 0
+                            if _bin in df.columns else pd.Series(False, index=df.index))
+                else:
+                    _src = _resolve(_q)
+                    _sel = (pd.to_numeric(df[_src], errors="coerce") == float(_code)
+                            if _src in df.columns else pd.Series(False, index=df.index))
+                _texts.append(df[_ocols[_code]].where(_sel))
+            _merged = merge_ft_codes(other_pool_values(_texts), _cfg.get("ft_codes"))
+            _cols = []
+            for _code, _t in zip(_codes, _texts):
+                _col = f"__oth_{_idx}_{_k}_{_code}"
+                _ft_new_cols[_col] = ft_code_series(_t, _merged)
+                _cols.append(_col)
+            other_ctx.setdefault(_idx, {})[",".join(_codes)] = (
+                _cols, _merged, _cfg.get("choices") or [], frozenset(_codes))
+
     if _ft_new_cols:
         df = df.assign(**_ft_new_cols)
 
@@ -3067,6 +3166,8 @@ def compute_table(
                 if atype not in CODEABLE_TYPES or not choices_i18n:
                     continue
 
+                _pct_start   = len(rows)
+                _grp_codes: dict[int, frozenset] = {}   # id(group row) → its codes (Other pooling)
                 _choices_cfg = sc.get("choices", [])
                 sorted_codes  = sorted(choices_i18n.keys(), key=lambda x: int(x))
 
@@ -3115,8 +3216,10 @@ def compute_table(
                         g_sig = (_compute_sig_ma_group(ma_raw_cols, grp_codes, df, banner_cols, sig_config)
                                  if is_ma else
                                  _compute_sig_group(q_col, grp_codes, df, banner_cols, sig_config))
-                        return StubRow(label=label, row_type="group", counts=g_cnts,
+                        _row = StubRow(label=label, row_type="group", counts=g_cnts,
                                        values=g_pcts, sig_marks=g_sig)
+                        _grp_codes[id(_row)] = frozenset(str(c) for c in grp_codes)
+                        return _row
                     rows.extend(_render_unified_choices_rows(
                         _choices_cfg, sorted_codes, set(choices_i18n),
                         _sa_pct_row, _sa_grp_row,
@@ -3139,12 +3242,18 @@ def compute_table(
                                        if is_ma else
                                        _compute_sig_group(q_col, grp_codes, df, banner_cols, sig_config)),
                         ))
+                        _grp_codes[id(rows[-1])] = frozenset(grp_codes)
                         if grp.get("type", "combine") == "netted":
                             for code in grp_codes:
                                 rows.append(_sa_pct_row(code))
 
                     for code in display_codes:
                         rows.append(_sa_pct_row(code))
+
+                _oth = other_ctx.get(q_idx - 1)
+                if _oth:
+                    rows[_pct_start:] = _insert_other_rows(
+                        rows[_pct_start:], _oth, sub_dfs, bases, n, _grp_codes)
 
             elif stat == "nps":
                 if atype not in CODEABLE_TYPES or not choices_i18n:
